@@ -2,6 +2,7 @@ import { motion } from 'framer-motion'
 import {
   ArrowDownToLine,
   ArrowLeftRight,
+  MicVocal,
   Pause,
   Play,
   Repeat,
@@ -15,6 +16,7 @@ import { useState, type ReactNode } from 'react'
 import type { RepeatMode } from '../../../../shared/types'
 import { Button } from '@/components/ui/button'
 import { CoverArt } from '@/components/ui/cover-art'
+import { LyricLine, scaledSize } from '@/components/ui/lyric-line'
 import { MarqueeText } from '@/components/ui/marquee-text'
 import { TimelineSlider } from '@/components/ui/timeline-slider'
 import { VisualizerBars } from '@/components/ui/visualizer-bars'
@@ -77,6 +79,17 @@ export interface NowPlayingCardProps {
   onToggleMute(): void
   onCycleSession(): void
   onOpenEqualizer(): void
+  /** The lyrics setting, for the quick switch on the artwork. */
+  lyricsOn: boolean
+  onToggleLyrics(): void
+  /**
+   * The line under the artwork: the words being sung, or a faint status. Null hides the row.
+   * `open`: clicking it opens the big lyrics.
+   */
+  lyric: { key: string; text: string; faint: boolean; open: boolean } | null
+  onOpenLyrics(): void
+  /** The lyrics size setting (LYRICS_SIZES): 1 is the normal size. */
+  lyricScale?: number
 }
 
 function ControlButton({
@@ -181,15 +194,32 @@ function TimelineRow({
  * The expanded card. Adapted from the 21st.dev AudioPlayer: same layout and controls, but it
  * drives whichever player Windows reports instead of an <audio> element of its own.
  */
+/** The artwork's height in the card (less while a lyric takes two lines). */
+const COVER_HEIGHT = 172
+/** The cover never gets smaller than this to make room for the words. */
+const MIN_COVER_HEIGHT = 92
+/** Past this, the card's words would crowd the cover out; the floating line and the big view keep growing. */
+const CARD_MAX_SCALE = 1.6
+const cardLyricScale = (scale: number | undefined): number => Math.min(scale ?? 1, CARD_MAX_SCALE)
+
 export function NowPlayingCard(props: NowPlayingCardProps) {
   const { palette } = props
   // Players that can't shuffle or repeat (browsers, Apple Music...) don't get dead buttons.
   const sideButtons = props.canShuffle || props.canRepeat
+  // A lyric on two lines takes its second line from the artwork: the card keeps its height, so
+  // it never grows past the room the window has above or below the pill (and doesn't jump).
+  const [lyricRows, setLyricRows] = useState(1)
+  // The cover gives up whatever the words take beyond one normal-sized line (a second line, a
+  // bigger size), so the card keeps its height. The card's words stop growing at CARD_MAX_SCALE.
+  const lyricExtra = props.lyric ? lyricRows * scaledSize('card', cardLyricScale(props.lyricScale)).height - scaledSize('card', 1).height : 0
 
   return (
     <div className="flex flex-col p-3">
       {/* Artwork with live bars */}
-      <div className="relative h-[172px] overflow-hidden rounded-[18px]">
+      <div
+        className="relative overflow-hidden rounded-[18px] transition-[height] duration-300 ease-out"
+        style={{ height: Math.max(MIN_COVER_HEIGHT, COVER_HEIGHT - lyricExtra) }}
+      >
         <CoverArt src={props.cover} className="absolute inset-0" iconClassName="size-10" />
         {props.showVisualizer !== false && (
           <>
@@ -222,6 +252,21 @@ export function NowPlayingCard(props: NowPlayingCardProps) {
         <button
           type="button"
           data-no-drag
+          onClick={props.onToggleLyrics}
+          aria-label="Lyrics"
+          aria-pressed={props.lyricsOn}
+          title={props.lyricsOn ? 'Lyrics are on' : 'Show lyrics'}
+          className={cn(
+            'absolute right-12 top-2.5 grid size-8 place-items-center rounded-full transition-colors',
+            !props.lyricsOn && 'bg-black/45 text-white/90 hover:bg-black/60'
+          )}
+          style={props.lyricsOn ? { background: palette.tint, color: palette.tintInk } : undefined}
+        >
+          <MicVocal className="size-4" strokeWidth={2.4} />
+        </button>
+        <button
+          type="button"
+          data-no-drag
           onClick={props.onOpenEqualizer}
           aria-label="Equalizer"
           title="Equalizer"
@@ -230,6 +275,21 @@ export function NowPlayingCard(props: NowPlayingCardProps) {
           <SlidersHorizontal className="size-4" strokeWidth={2.4} />
         </button>
       </div>
+
+      {/* The line being sung, right under the artwork */}
+      {props.lyric && (
+        <LyricLine
+          variant="card"
+          scale={cardLyricScale(props.lyricScale)}
+          lineKey={props.lyric.key}
+          text={props.lyric.text}
+          faint={props.lyric.faint}
+          tint={palette.tint}
+          onOpen={props.lyric.open ? props.onOpenLyrics : undefined}
+          onRows={setLyricRows}
+          className="-mb-1 mt-2.5"
+        />
+      )}
 
       {/* Title and artist */}
       <div className="mt-3.5 min-w-0 text-center">

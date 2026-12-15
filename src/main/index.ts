@@ -14,11 +14,12 @@ import {
 import { cpus } from 'node:os'
 import { clamp, sanitizeEq } from '../shared/eq'
 import { togglePlayer, type PlayerFilter } from '../shared/apps'
-import { APP_AUTHOR_URL, APP_NAME, type EqStatus, type InitialState, type MediaCommand, type MediaSession, type WidgetSettings } from '../shared/types'
+import { APP_AUTHOR_URL, APP_NAME, type EqStatus, type InitialState, type LyricsQuery, type LyricsResult, type MediaCommand, type MediaSession, type WidgetSettings } from '../shared/types'
 import { DOWNLOAD_URL, EqualizerApo } from './eq/equalizer-apo'
 import { MusicEqController } from './eq/music-eq'
 import { CABLE_PAGE } from './eq/virtual-cable'
 import { MediaHub, type MediaMode } from './media/media-hub'
+import { LyricsLookup } from './media/lyrics-lookup'
 import { log } from './log'
 import { buildMenu, type MenuContext } from './menu'
 import { resourcePath } from './paths'
@@ -129,7 +130,6 @@ async function main(): Promise<void> {
     media,
     getEq: () => settings.get().eq,
     getBoost: (appId) => settings.get().boosts[appId] ?? 1,
-    setAppVolume: (app, level) => media.command({ type: 'volume', value: level, app }),
     getWhispering: () => settings.get().whispering,
     setWhispering: (whispering) => settings.update({ whispering }),
     getRoutedApps: () => settings.get().routedApps,
@@ -203,8 +203,10 @@ async function main(): Promise<void> {
   }
 
   function startAudioCapture(): void {
-    // Hidden, the widget doesn't listen at all; it starts again when it's shown.
-    if (!isWindows || !settings.get().widget.visualizer || !widget.isVisible()) return
+    // Hidden, the widget doesn't listen at all; it starts again when it's shown. It listens for
+    // the bars, and for the lyrics (the beat says how fast a sped up or slowed edit plays).
+    const { visualizer, lyrics } = settings.get().widget
+    if (!isWindows || !(visualizer || lyrics) || !widget.isVisible()) return
     const contents = widget.win?.webContents
     if (!contents || contents.isDestroyed()) return
     // Run with a user gesture: Chromium only grants screen/audio capture to user-initiated calls.
@@ -224,7 +226,7 @@ async function main(): Promise<void> {
     widget.send('settings:changed', next)
     if (next.demo !== before.demo) media.use(mediaMode())
     if (next.onlineCovers !== before.onlineCovers) media.setOnlineCovers(next.onlineCovers)
-    if (next.visualizer && !before.visualizer) startAudioCapture()
+    if ((next.visualizer || next.lyrics) && !(before.visualizer || before.lyrics)) startAudioCapture()
     refreshTray()
   }
 
@@ -237,7 +239,7 @@ async function main(): Promise<void> {
   /**
    * Windows lists each of the overlay's processes on its own in Task Manager (it only groups apps
    * with a taskbar window), so the tray menu shows the total: every Electron process plus the
-   * PowerShell media reader. CPU is a share of the whole processor, like Task Manager's.
+   * media bridge (media-bridge.exe, or PowerShell when it falls back). CPU is a share of the whole processor, like Task Manager's.
    */
   let usage: string | null = null
   // First breakdown a minute after start, then every few minutes.
@@ -261,7 +263,7 @@ async function main(): Promise<void> {
     if (helper) {
       cpu += helper.cpuPercent
       memoryMb += helper.memoryMb
-      parts.push(`PowerShell ${helper.cpuPercent.toFixed(1)}% ${Math.round(helper.memoryMb)} MB`)
+      parts.push(`Media bridge ${helper.cpuPercent.toFixed(1)}% ${Math.round(helper.memoryMb)} MB`)
     }
     // Now and then, the breakdown per process for the log (to see what a high total comes from).
     if (Date.now() - usageLoggedAt >= USAGE_LOG_EVERY_MS) {
@@ -475,6 +477,33 @@ async function main(): Promise<void> {
     await apo.installEngine()
     return refreshEq()
   })
+  const lyrics = new LyricsLookup(settings.get().clientId)
+  ipcMain.handle('lyrics:find', async (event, query: unknown): Promise<LyricsResult> => {
+    const none: LyricsResult = { status: 'none', synced: false, lines: [] }
+    if (!isOwnSender(event) || !settings.get().widget.lyrics) return none
+    const raw = (typeof query === 'object' && query !== null ? query : {}) as Partial<LyricsQuery>
+    const text = (value: unknown): string => (typeof value === 'string' ? value.slice(0, 300) : '')
+    const durationMs = typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) ? clamp(raw.durationMs, 0, 6 * 3600_000) : 0
+    return lyrics.find({ title: text(raw.title), artist: text(raw.artist), album: text(raw.album), durationMs })
+  })
+  ipcMain.on('lyrics:enabled', (event, enabled: unknown) => {
+    if (isOwnSender(event)) updateSettings({ lyrics: enabled === true })
+  })
+  ipcMain.on('lyrics:see-through', (event, on: unknown) => {
+    if (isOwnSender(event)) updateSettings({ lyricsSeeThrough: on === true })
+  })
+  // A lyrics credit's link: only the lyrics sources' own sites, never any address the page passes.
+  const CREDIT_HOSTS = new Set(['lrclib.net', 'unison.betterlyrics.org', 'github.com'])
+  ipcMain.on('lyrics:open-credit', (event, raw: unknown) => {
+    if (!isOwnSender(event) || typeof raw !== 'string' || raw.length > 500) return
+    try {
+      const url = new URL(raw)
+      const allowed = url.protocol === 'https:' && CREDIT_HOSTS.has(url.hostname)
+      if (allowed && (url.hostname !== 'github.com' || url.pathname.startsWith('/AlFarrizi-Studio/LiriQo'))) void shell.openExternal(url.href)
+    } catch {
+      // Not an address: nothing to open.
+    }
+  })
   // The credit's name: only this one fixed address, never one the page passes in.
   ipcMain.on('app:author-page', (event) => {
     if (isOwnSender(event)) void shell.openExternal(APP_AUTHOR_URL)
@@ -557,7 +586,7 @@ async function main(): Promise<void> {
     log('app', 'Windows is shutting down or signing out')
     musicEq.dispose()
     settings.flush()
-    media.stop()
+    void media.stop()
   })
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event) => event.preventDefault())
@@ -575,14 +604,27 @@ async function main(): Promise<void> {
   updater.start()
 
   app.on('second-instance', () => setVisible(true))
-  app.on('before-quit', () => {
+  // Quitting waits (2 s at most) for the bridge to finish: it sends any routed player back to the
+  // normal output device and gives a player turned down on the cable its volume back. Quitting
+  // without waiting could leave the player quiet.
+  let quitStarted = false
+  let quitReady = false
+  app.on('before-quit', (event) => {
+    if (quitReady) return
+    event.preventDefault()
+    if (quitStarted) return
+    quitStarted = true
     clearInterval(usageTimer)
     updater.dispose()
-    // Stopping the bridge also sends any routed player back to the normal output device.
     musicEq.dispose()
     settings.flush()
-    media.stop()
-    widget.dispose()
+    if (widget.win && !widget.win.isDestroyed()) widget.win.hide()
+    void media.stop().finally(() => {
+      settings.flush()
+      widget.dispose()
+      quitReady = true
+      app.quit()
+    })
   })
   app.on('window-all-closed', () => app.quit())
 }

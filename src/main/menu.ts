@@ -1,6 +1,6 @@
 import { Menu, type MenuItemConstructorOptions } from 'electron'
 import { classifyPlayer, isPlayerAllowed, type PlayerFilter } from '../shared/apps'
-import { APP_CREDIT, APP_NAME, type EqStatus, type UpdateStatus, type WidgetSettings } from '../shared/types'
+import { APP_CREDIT, APP_NAME, LYRICS_SIZES, type EqStatus, type LyricsSize, type UpdateStatus, type WidgetSettings } from '../shared/types'
 
 export interface MenuContext {
   visible: boolean
@@ -123,6 +123,29 @@ export function buildMenu(ctx: MenuContext): Menu {
       checked: settings.onlineCovers,
       enabled: ctx.isWindows && !settings.demo,
       click: (item) => ctx.updateSettings({ onlineCovers: item.checked })
+    },
+    {
+      label: 'Lyrics',
+      toolTip: 'Show the words of the song, in time with the music, from LRCLIB (lrclib.net).',
+      type: 'checkbox',
+      checked: settings.lyrics,
+      click: (item) => ctx.updateSettings({ lyrics: item.checked })
+    },
+    {
+      label: 'Lyrics size',
+      submenu: (Object.keys(LYRICS_SIZES) as LyricsSize[]).map((size) => ({
+        label: LYRICS_SIZES[size].label,
+        type: 'radio' as const,
+        checked: settings.lyricsSize === size,
+        click: () => ctx.updateSettings({ lyricsSize: size })
+      }))
+    },
+    {
+      label: 'See-through lyrics view',
+      toolTip: 'The big lyrics view without the card behind it: only the words, over whatever is on screen.',
+      type: 'checkbox',
+      checked: settings.lyricsSeeThrough,
+      click: (item) => ctx.updateSettings({ lyricsSeeThrough: item.checked })
     },
     {
       label: 'Demo tracks',

@@ -1,17 +1,22 @@
 import { AnimatePresence, motion } from 'framer-motion'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { classifyPlayer } from '../../../../shared/apps'
-import { APP_AUTHOR, APP_NAME, GEOMETRY, PILL_TOP, type MediaRefusal } from '../../../../shared/types'
+import { APP_AUTHOR, APP_NAME, GEOMETRY, LYRICS_SIZES, PILL_TOP, type MediaRefusal } from '../../../../shared/types'
+import { LyricLine, scaledSize } from '@/components/ui/lyric-line'
 import { NowPlayingCard } from '@/components/ui/now-playing-card'
 import { NowPlayingPill } from '@/components/ui/now-playing-pill'
 import { EqualizerView } from '@/components/widget/equalizer-view'
+import { LyricsView } from '@/components/widget/lyrics-view'
 import { useBackdrop, useCoverPalette, useDisplayedCover } from '@/hooks/use-cover'
+import { lyricsSpeed, tempoHint, useCurrentLine, useLyrics, useLyricsOffset, type LyricsState } from '@/hooks/use-lyrics'
+import { useTempoMatch } from '@/lib/tempo'
+import { step } from '@/lib/diagnostics'
 import { usePlayback } from '@/hooks/use-playback'
 import { audioLevels } from '@/lib/audio-levels'
 import { getState, useWidget } from '@/lib/store'
 import { cn } from '@/lib/utils'
 
-type View = 'player' | 'eq'
+type View = 'player' | 'eq' | 'lyrics'
 type TimerName = 'expand' | 'collapse' | 'idle' | 'resetView' | 'sticky'
 
 const COLLAPSE_DELAY_MS = 600
@@ -28,6 +33,27 @@ const BARS_FPS = 30
 const POINTER_SEEN_MS = 250
 /** The widget's position is re-checked this often, in case something moved it without a resize. */
 const HIT_RECT_CHECK_MS = 2000
+/** Space between the pill and the lyrics floating by it. */
+const FLOATING_GAP = 6
+
+/** The one line of lyrics to show, or null for none: the words being sung, or a faint status. */
+function lyricLine(lyrics: LyricsState, current: number, trackKey: string): { key: string; text: string; faint: boolean; synced: boolean } | null {
+  switch (lyrics.status) {
+    case 'loading':
+      return { key: `${trackKey}:loading`, text: '· · ·', faint: true, synced: false }
+    case 'instrumental':
+      return { key: `${trackKey}:instrumental`, text: '♪  Instrumental', faint: true, synced: false }
+    case 'found': {
+      if (!lyrics.synced) return { key: `${trackKey}:plain`, text: 'Show lyrics', faint: true, synced: false }
+      // The index can be a render behind a new song's lines.
+      const text = lyrics.lines[current]?.text ?? ''
+      // Before the first line and between verses: a note, like Spotify's.
+      return { key: `${trackKey}:${current}`, text: text || '♪', faint: !text, synced: true }
+    }
+    default:
+      return null
+  }
+}
 
 function refusalText(refusal: MediaRefusal, appName: string): string {
   const player = appName || 'The player'
@@ -52,6 +78,36 @@ export function Widget() {
   const coverSrc = useDisplayedCover(session?.trackKey ?? null, coverState)
   const palette = useCoverPalette(coverSrc)
   const backdrop = useBackdrop(coverSrc, GEOMETRY.cardWidth, GEOMETRY.cardMaxHeight)
+  const visible = useWidget((state) => state.visible)
+  const empty = !session || (!session.title && !session.artist)
+  const lyrics = useLyrics(empty ? null : session, settings.lyrics)
+  // A sped up or slowed edit: the music's beat against the original song's tempo says how much
+  // faster or slower it plays, and the lyrics' times are stretched to match (see lyricsSpeed).
+  const tempo = useTempoMatch({
+    active: lyrics.status === 'found' && lyrics.synced && playback.playing,
+    trackKey: session?.trackKey ?? '',
+    originalBpm: lyrics.synced ? (lyrics.song?.bpm ?? null) : null,
+    hintRatio: tempoHint(lyrics, session?.durationMs ?? 0, session?.title ?? '')
+  })
+  const decision = lyricsSpeed(lyrics, session?.durationMs ?? 0, tempo.ratio)
+  const speed = decision.speed
+  // Each new decision in the log, to see why a song's lyrics ran at the speed they did.
+  const lastDecision = useRef('')
+  useEffect(() => {
+    if (!lyrics.synced || !session?.trackKey) return
+    const said = `${session.trackKey}|${speed.toFixed(3)}|${decision.why}`
+    if (said === lastDecision.current) return
+    lastDecision.current = said
+    step('lyrics', `${JSON.stringify(session.title)}: speed ×${speed.toFixed(3)}, ${decision.why}`)
+  }, [lyrics.synced, session?.trackKey, session?.title, speed, decision.why])
+  // The song's position as the lyrics see it: at the lyrics' speed, moved by the user's sync
+  // nudge for this song (in the track's own time).
+  const [lyricsOffset, setLyricsOffset] = useLyricsOffset(session?.trackKey ?? '')
+  const { getPosition, seek } = playback
+  const lyricsPosition = useCallback((now: number) => (getPosition(now) + lyricsOffset) * speed, [getPosition, lyricsOffset, speed])
+  const seekToLyric = useCallback((timeMs: number) => seek(Math.max(0, timeMs / speed - lyricsOffset)), [seek, lyricsOffset, speed])
+  const currentLine = useCurrentLine(lyrics, lyricsPosition, playback.playing && visible, (session?.rate ?? 1) * speed)
+  const line = useMemo(() => lyricLine(lyrics, currentLine, session?.trackKey ?? ''), [lyrics, currentLine, session?.trackKey])
   const refusal = useWidget((state) => state.refusal)
   const [notice, setNotice] = useState<string | null>(null)
   const appNameRef = useRef('')
@@ -66,6 +122,8 @@ export function Widget() {
   const [expanded, setExpanded] = useState(false)
   const [view, setView] = useState<View>('player')
   const [idle, setIdle] = useState(false)
+  // The mouse is over the widget (for the see-through lyrics view, which shows its card faintly then).
+  const [hovered, setHovered] = useState(false)
   const [cardHeight, setCardHeight] = useState(364)
   // Which way the card opens. The pill sits in the same spot either way, so the direction only
   // changes while the card is folded away; an open card never jumps.
@@ -77,6 +135,7 @@ export function Widget() {
   }, [expanded, direction, preferredDirection])
 
   const shellRef = useRef<HTMLDivElement>(null)
+  const floatingRef = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const timers = useRef<Record<TimerName, number>>({ expand: 0, collapse: 0, idle: 0, resetView: 0, sticky: 0 })
   const hoveredRef = useRef(false)
@@ -145,10 +204,30 @@ export function Widget() {
     scheduleIdle()
   }, [clearTimer, startTimer, showView, scheduleIdle])
 
+  // The big lyrics: closing them goes back to where they were opened from (the pill's floating
+  // line folds the card away again, the card's line goes back to the player).
+  const lyricsFromPill = useRef(false)
+  const openLyrics = useCallback(
+    (fromPill: boolean) => {
+      lyricsFromPill.current = fromPill
+      if (fromPill) open('lyrics')
+      else showView('lyrics')
+    },
+    [open, showView]
+  )
+  const closeLyrics = useCallback(() => {
+    if (lyricsFromPill.current) close()
+    else showView('player')
+  }, [close, showView])
+  useEffect(() => {
+    if (!settings.lyrics && viewRef.current === 'lyrics') closeLyrics()
+  }, [settings.lyrics, closeLyrics])
+
   const handleEnter = useCallback(() => {
     api.setInteractive(true)
     if (hoveredRef.current) return
     hoveredRef.current = true
+    setHovered(true)
     clearTimer('collapse')
     clearTimer('idle')
     clearTimer('sticky')
@@ -163,10 +242,14 @@ export function Widget() {
     api.setInteractive(false)
     if (!hoveredRef.current) return
     hoveredRef.current = false
+    setHovered(false)
     clearTimer('expand')
     if (expandedRef.current) {
       // Typing a name: stay open (the countdown starts once it's done, see below).
-      if (!getState().typing) startTimer('collapse', viewRef.current === 'eq' ? COLLAPSE_DELAY_EQ_MS : COLLAPSE_DELAY_MS, close)
+      // The big lyrics stay until they're closed.
+      if (!getState().typing && viewRef.current !== 'lyrics') {
+        startTimer('collapse', viewRef.current === 'eq' ? COLLAPSE_DELAY_EQ_MS : COLLAPSE_DELAY_MS, close)
+      }
     } else {
       scheduleIdle()
     }
@@ -179,7 +262,7 @@ export function Widget() {
       clearTimer('collapse')
       return
     }
-    if (expandedRef.current && !hoveredRef.current) {
+    if (expandedRef.current && !hoveredRef.current && viewRef.current !== 'lyrics') {
       startTimer('collapse', viewRef.current === 'eq' ? COLLAPSE_DELAY_EQ_MS : COLLAPSE_DELAY_MS, close)
     }
   }, [typing, clearTimer, startTimer, close])
@@ -203,7 +286,7 @@ export function Widget() {
         }
         // The main process thinks the pointer left, but it's still right here: keep the mouse,
         // or the widget couldn't be clicked or dragged until the pointer went away and back.
-        if (shellRef.current?.matches(':hover')) {
+        if (shellRef.current?.matches(':hover') || floatingRef.current?.matches(':hover')) {
           api.setInteractive(true)
           return
         }
@@ -239,9 +322,31 @@ export function Widget() {
   // Visualizer
   useEffect(() => audioLevels.setPlaying(playback.playing), [playback.playing])
   useEffect(() => audioLevels.setMaxFps(BARS_FPS), [])
+  // The capture also serves the lyrics' tempo match (see useTempoMatch): off only without both.
   useEffect(() => {
-    if (!settings.visualizer) audioLevels.stopLive()
-  }, [settings.visualizer])
+    if (!settings.visualizer && !settings.lyrics) audioLevels.stopLive()
+  }, [settings.visualizer, settings.lyrics])
+
+  // The floating lyrics: only synced words, only while the card is folded away.
+  const lyricScale = (LYRICS_SIZES[settings.lyricsSize] ?? LYRICS_SIZES.normal).scale
+  // The big lyrics view without its card behind it (a setting).
+  const seeThrough = settings.lyricsSeeThrough && expanded && view === 'lyrics'
+  const floatingShown = settings.lyrics && !expanded && !empty && line !== null && line.synced
+  const onFloatingEnter = () => {
+    api.setInteractive(true)
+    api.pointerSeen()
+    clearTimer('idle')
+    setIdle(false)
+  }
+  const onFloatingMove = () => {
+    if (performance.now() - pointerSeenAt.current < POINTER_SEEN_MS) return
+    pointerSeenAt.current = performance.now()
+    api.pointerSeen()
+  }
+  const onFloatingLeave = () => {
+    if (!shellRef.current?.matches(':hover')) api.setInteractive(false)
+    if (!hoveredRef.current && !expandedRef.current) scheduleIdle()
+  }
 
   // Tell the main process where the widget is, so clicks elsewhere pass through.
   useLayoutEffect(() => {
@@ -257,7 +362,13 @@ export function Widget() {
         y: Math.round(rect.top),
         width: Math.round(rect.width),
         height: Math.round(rect.height),
-        viewWidth: window.innerWidth
+        viewWidth: window.innerWidth,
+        extra: null as { x: number; y: number; width: number; height: number } | null
+      }
+      const floating = floatingShown ? floatingRef.current : null
+      if (floating) {
+        const box = floating.getBoundingClientRect()
+        next.extra = { x: Math.round(box.left), y: Math.round(box.top), width: Math.round(box.width), height: Math.round(box.height) }
       }
       const key = JSON.stringify(next)
       if (!force && key === last) return
@@ -269,6 +380,8 @@ export function Widget() {
     }
     const observer = new ResizeObserver(schedule)
     observer.observe(element)
+    // The floating lyrics grow to two lines and back: their click area follows.
+    if (floatingRef.current) observer.observe(floatingRef.current)
     window.addEventListener('resize', schedule)
     // Size changes are seen straight away; this catches a move without one (a resized window).
     const check = window.setInterval(() => report(false), HIT_RECT_CHECK_MS)
@@ -279,7 +392,7 @@ export function Widget() {
       window.clearInterval(check)
       cancelAnimationFrame(frame)
     }
-  }, [api, direction])
+  }, [api, direction, floatingShown, lyricScale])
 
   // The card's height follows its content (player or equalizer).
   useLayoutEffect(() => {
@@ -353,7 +466,6 @@ export function Widget() {
   }
 
   // Display values
-  const empty = !session || (!session.title && !session.artist)
   const bridgeProblem = bridge.state === 'error' || bridge.state === 'unsupported'
   const pillTitle = empty ? 'Nothing playing' : session.title || session.appName
   const pillSubtitle = empty
@@ -384,15 +496,55 @@ export function Widget() {
       ? { top: PILL_TOP }
       : { bottom: GEOMETRY.windowHeight - PILL_TOP - GEOMETRY.pillHeight }
   const edgeStyle = direction === 'down' ? { top: 0 } : { bottom: 0 }
+  // Below the pill, or above it when the pill is low on the screen (where the card opens too).
+  const floatingStyle =
+    direction === 'down'
+      ? { top: PILL_TOP + GEOMETRY.pillHeight + FLOATING_GAP }
+      : { bottom: GEOMETRY.windowHeight - PILL_TOP + FLOATING_GAP }
 
   return (
     <div className="relative h-screen w-screen">
+      {/* Lyrics floating by the pill: just the words, straight on the desktop. */}
+      <div
+        ref={floatingRef}
+        className={cn('absolute left-1/2 -translate-x-1/2', !floatingShown && 'pointer-events-none')}
+        style={{ ...floatingStyle, width: GEOMETRY.pillWidth, minHeight: scaledSize('floating', lyricScale).height }}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          api.showMenu()
+        }}
+      >
+        <AnimatePresence>
+          {floatingShown && line && (
+            <motion.div
+              key="floating"
+              initial={{ opacity: 0, y: direction === 'down' ? -6 : 6 }}
+              animate={{ opacity: idle ? settings.idleOpacity : 1, y: 0 }}
+              exit={{ opacity: 0, y: direction === 'down' ? -6 : 6, transition: { duration: 0.12 } }}
+              transition={{ opacity: { duration: idle ? 0.9 : 0.25, ease: 'easeOut' }, y: SPRING }}
+            >
+              <LyricLine
+                variant="floating"
+                scale={lyricScale}
+                lineKey={line.key}
+                text={line.text}
+                faint={line.faint}
+                tint={palette.tint}
+                onOpen={() => openLyrics(true)}
+                onMouseEnter={onFloatingEnter}
+                onMouseMove={onFloatingMove}
+                onMouseLeave={onFloatingLeave}
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
       <div className="pointer-events-none absolute inset-x-0 flex justify-center" style={anchorStyle}>
         <motion.div
           ref={shellRef}
           className={cn(
-            'pointer-events-auto relative overflow-hidden text-white',
-            'shadow-[0_14px_34px_-14px_rgba(0,0,0,0.7),0_2px_8px_-2px_rgba(0,0,0,0.35)]'
+            'pointer-events-auto relative overflow-hidden text-white transition-shadow duration-300',
+            !seeThrough && 'shadow-[0_14px_34px_-14px_rgba(0,0,0,0.7),0_2px_8px_-2px_rgba(0,0,0,0.35)]'
           )}
           initial={false}
           animate={{
@@ -416,7 +568,15 @@ export function Widget() {
             api.showMenu()
           }}
         >
-          {/* Backdrop: the artwork's own colour, blurred, under a darkening wash. */}
+          {/* Backdrop: the artwork's own colour, blurred, under a darkening wash. Gone in the
+              see-through lyrics view (only a hint of it while the mouse is over it). */}
+          <motion.div
+            className="pointer-events-none absolute inset-0"
+            initial={false}
+            animate={{ opacity: seeThrough ? (hovered ? 0.32 : 0) : 1 }}
+            transition={{ duration: 0.35, ease: 'easeOut' }}
+            aria-hidden
+          >
           <div className="pointer-events-none absolute inset-0" style={{ background: palette.base }} aria-hidden />
           <div
             className="pointer-events-none absolute left-1/2 -translate-x-1/2"
@@ -447,6 +607,7 @@ export function Widget() {
             transition={SPRING}
             aria-hidden
           />
+          </motion.div>
 
           {/* Pill */}
           <motion.div
@@ -554,6 +715,42 @@ export function Widget() {
                     onToggleMute={playback.toggleMute}
                     onCycleSession={playback.cycleSession}
                     onOpenEqualizer={() => showView('eq')}
+                    lyricsOn={settings.lyrics}
+                    onToggleLyrics={() => api.lyrics.setEnabled(!settings.lyrics)}
+                    lyric={
+                      settings.lyrics && !empty && line
+                        ? { key: line.key, text: line.text, faint: line.faint, open: lyrics.status === 'found' }
+                        : null
+                    }
+                    onOpenLyrics={() => openLyrics(false)}
+                    lyricScale={lyricScale}
+                  />
+                </motion.div>
+              ) : view === 'lyrics' ? (
+                <motion.div
+                  key="lyrics"
+                  initial={{ opacity: 0, y: direction === 'down' ? -14 : 14, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.97 }}
+                  transition={{ duration: 0.24, ease: 'easeOut' }}
+                >
+                  <LyricsView
+                    lyrics={lyrics}
+                    current={currentLine}
+                    title={empty ? 'Nothing playing' : session.title || session.appName}
+                    artist={empty ? '' : session.artist || session.appName}
+                    cover={coverSrc}
+                    palette={palette}
+                    open={expanded && view === 'lyrics'}
+                    canSeek={session?.canSeek ?? false}
+                    onSeek={seekToLyric}
+                    offsetMs={lyricsOffset}
+                    onOffset={setLyricsOffset}
+                    speed={speed}
+                    seeThrough={settings.lyricsSeeThrough}
+                    onSeeThrough={(on) => api.lyrics.setSeeThrough(on)}
+                    onClose={closeLyrics}
+                    scale={lyricScale}
                   />
                 </motion.div>
               ) : (

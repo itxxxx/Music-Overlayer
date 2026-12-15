@@ -5,6 +5,8 @@ import type {
   ExpandDirection,
   HitRect,
   InitialState,
+  LyricsQuery,
+  LyricsResult,
   MediaCommand,
   MediaCover,
   MediaRefusal,
@@ -64,6 +66,17 @@ export interface WidgetApi {
   requestAudioCapture(): void
   /** System-audio capture gave no sound (for the log). */
   reportNoSystemAudio(): void
+
+  lyrics: {
+    /** The track's lyrics from LRCLIB, Unison or LiriQo (the main process asks, and remembers the answer). */
+    find(query: LyricsQuery): Promise<LyricsResult>
+    /** Turn the lyrics on or off (the same setting as the tray menu's). */
+    setEnabled(enabled: boolean): void
+    /** The big lyrics view with or without the card behind it (the same setting as the tray menu's). */
+    setSeeThrough(on: boolean): void
+    /** Open a lyrics credit's page (the source, or who submitted them) in the browser. */
+    openCredit(url: string): void
+  }
 
   eq: {
     apply(settings: EqSettings): Promise<EqStatus>

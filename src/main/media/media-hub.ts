@@ -77,6 +77,7 @@ export class MediaHub extends EventEmitter<MediaSourceEvents> {
     source.on('cable', (cable) => this.emit('cable', cable))
     source.on('routed', (result) => this.emit('routed', result))
     source.on('unrouted', (result) => this.emit('unrouted', result))
+    source.on('restored', (result) => this.emit('restored', result))
     this.source = source
     source.start()
   }
@@ -98,6 +99,14 @@ export class MediaHub extends EventEmitter<MediaSourceEvents> {
     this.source?.unroute(appId)
   }
 
+  whisperVolume(appId: string, level: number): void {
+    this.source?.whisperVolume(appId, level)
+  }
+
+  restoreVolume(appId: string, level: number): void {
+    this.source?.restoreVolume(appId, level)
+  }
+
   setOnlineCovers(enabled: boolean): void {
     this.onlineCovers = enabled
     if (enabled) this.scheduleOnlineCover()
@@ -108,12 +117,14 @@ export class MediaHub extends EventEmitter<MediaSourceEvents> {
     this.source?.command(command)
   }
 
-  stop(): void {
+  /** Resolves once the source's helper has done its last commands (see WindowsMediaBridge.stop). */
+  async stop(): Promise<void> {
     this.clearCoverTimer()
-    this.source?.stop()
+    const stopped = this.source?.stop()
     this.source?.removeAllListeners()
     this.source = null
     this.mode = null
+    await stopped
   }
 
   private clearCoverTimer(): void {

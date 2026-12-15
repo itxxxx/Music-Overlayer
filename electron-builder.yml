@@ -7,6 +7,8 @@ directories:
 files:
   - out/**/*
 extraResources:
+  - from: resources/media-bridge.exe
+    to: media-bridge.exe
   - from: resources/media-bridge.ps1
     to: media-bridge.ps1
   - from: resources/media-native.cs

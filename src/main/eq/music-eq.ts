@@ -55,6 +55,17 @@ const LOUD_STRIKES_FORGOTTEN_MS = 30_000
 const MAKEUP_OFF = 1.01
 /** Don't repeat a volume fix for the same player more often than this. */
 const VOLUME_RETRY_MS = 2000
+/**
+ * A level at or below this was left by the whisper, not chosen by the user (the 16-bit whisper
+ * with the confirmation margin). The bridge uses the same figure in "restore".
+ */
+const WHISPER_CEILING = QUIET_LEVEL_16_BIT * CONFIRMED_RATIO
+/**
+ * A player turned down and not given back yet (the overlay quit or crashed first, or the player
+ * wasn't running): try again after this long, twice as long each time up to the maximum.
+ */
+const GIVE_BACK_RETRY_MS = 5000
+const GIVE_BACK_RETRY_MAX_MS = 5 * 60_000
 
 /** Written in Equalizer APO's file while the music-only mode is on. */
 export const MUSIC_ONLY_NOTE =
@@ -66,8 +77,6 @@ interface MusicEqOptions {
   getEq(): EqSettings
   /** The player's volume boost, 1–2. */
   getBoost(appId: string): number
-  /** Set a player's own volume in the Windows mixer. */
-  setAppVolume(appId: string, level: number): void
   /** Players turned down on the cable, with the volume to give back (kept across crashes). */
   getWhispering(): Record<string, number>
   setWhispering(levels: Record<string, number>): void
@@ -95,7 +104,10 @@ interface MusicEqOptions {
  * Sharing the whole screen on Discord records every program's own sound, wherever it plays: the
  * player (into the cable) and the overlay (its equalized copy, a moment later). So the player on
  * the cable is also turned down to a whisper in the Windows mixer and the window turns it back
- * up: viewers get the overlay's copy, and the player's is too quiet to hear.
+ * up: viewers get the overlay's copy, and the player's is too quiet to hear. Only the player's
+ * session on the cable is turned down: its volume on the speakers is never touched, so a quit or
+ * crash before it's given back can't leave it silent there. A player turned down stays in
+ * `whispering` (saved) until the bridge has given its volume back, whichever player is shown.
  */
 export class MusicEqController {
   private status: MusicEqStatus
@@ -131,6 +143,10 @@ export class MusicEqController {
   /** The make-up gain the window last said it applies. */
   private appliedMakeup = 1
   private volumeFixedAt = new Map<string, number>()
+  /** Players whose volume is due back (see GIVE_BACK_RETRY_MS): when to try next, and the wait. */
+  private giveBackAt = new Map<string, { at: number; wait: number }>()
+  /** Each player's last volume that wasn't a whisper, should its level on the cable be one. */
+  private heard = new Map<string, number>()
   private installing = false
   private installError: string | null = null
   private stopTimer: NodeJS.Timeout | null = null
@@ -146,6 +162,7 @@ export class MusicEqController {
     })
     media.on('routed', (result) => this.onRouted(result))
     media.on('unrouted', (result) => this.onUnrouted(result))
+    media.on('restored', (result) => this.onRestored(result))
     media.on('session', () => this.update())
     media.on('status', (status) => {
       // A new bridge doesn't know what the last one routed; Windows still does.
@@ -153,10 +170,17 @@ export class MusicEqController {
         this.routedApp = null
         this.pending = null
         this.undoLeftovers()
+        // A new bridge: every player still turned down gets its volume back straight away.
+        this.giveBackAt.clear()
       }
       this.update()
     })
-    media.on('apps', (ids) => this.undoLeftovers(ids))
+    media.on('apps', (ids) => {
+      this.undoLeftovers(ids)
+      // A player turned down that just showed up: give its volume back now, not after a wait.
+      for (const id of ids) if (this.options.getWhispering()[id] !== undefined) this.giveBackAt.delete(id)
+      this.update()
+    })
   }
 
   get current(): MusicEqStatus {
@@ -241,7 +265,8 @@ export class MusicEqController {
       }
       if (!this.routedApp && this.pipelineWanted) this.scheduleStop()
     }
-    this.ensureTick(wanted || this.routedApp !== null || this.pipelineWanted || this.whisper !== null || this.restoring !== null)
+    const owed = Object.keys(this.options.getWhispering()).length > 0
+    this.ensureTick(wanted || this.routedApp !== null || this.pipelineWanted || this.whisper !== null || this.restoring !== null || owed)
     this.publish()
   }
 
@@ -270,17 +295,21 @@ export class MusicEqController {
       const safe = this.appliedMakeup <= MAKEUP_OFF || !this.pipelineRunning || this.routedApp !== target
       if (safe) {
         this.restoring = null
-        this.fixVolume(target, level, true)
+        this.giveBack(target, level)
       }
     }
+
+    // The player's volume while it isn't turned down, for a level on the cable left at a whisper.
+    if (app && volume !== null && volume > WHISPER_CEILING && this.whisper?.app !== app) this.heard.set(app, volume)
 
     const sinceRouted = Date.now() - this.routedAt
     const canJoin = !this.whisper && !this.restoring && onCable && app !== null && app !== this.noWhisper && volume !== null
     if (canJoin && app && volume !== null && sinceRouted < ROUTE_SETTLE_MS) {
       this.settleSoon(ROUTE_SETTLE_MS - sinceRouted + 10)
     } else if (canJoin && app && volume !== null) {
-      // A record left by a crash holds the real level: Windows' figure would be the whisper.
-      const level = this.options.getWhispering()[app] ?? volume
+      // A record left by a crash holds the real level: Windows' figure would be the whisper. With
+      // no record, a level that low is a whisper never given back: the volume it had elsewhere.
+      const level = this.options.getWhispering()[app] ?? (volume > WHISPER_CEILING ? volume : (this.heard.get(app) ?? 1))
       this.whisper = { app, level, quiet, confirmed: false, at: Date.now(), settle: SETTLE_MS }
       this.saveWhispering(app, level)
       const bits = this.cable.bits ? `${this.cable.bits}-bit cable` : 'cable of unknown bit depth'
@@ -306,14 +335,31 @@ export class MusicEqController {
       }
     }
 
-    // A record for a player that isn't whispering: it was turned down and not given back yet.
-    const records = this.options.getWhispering()
-    if (app && volume !== null && records[app] !== undefined && this.whisper?.app !== app) {
-      if (volume > QUIET_LEVEL_16_BIT * CONFIRMED_RATIO) this.saveWhispering(app, null)
-      else if (this.appliedMakeup <= MAKEUP_OFF || this.routedApp !== app || !this.pipelineRunning) {
-        this.fixVolume(app, records[app], false)
-      }
+    // A record for a player that isn't whispering: it was turned down and not given back yet
+    // (the overlay quit or crashed first, or the player had closed). Any player, shown or not.
+    const now = Date.now()
+    for (const [target, level] of Object.entries(this.options.getWhispering())) {
+      if (this.whisper?.app === target || this.restoring?.app === target) continue
+      // Still on the cable with the make-up gain up: it waits until that's off.
+      if (this.routedApp === target && this.pipelineRunning && this.appliedMakeup > MAKEUP_OFF) continue
+      const due = this.giveBackAt.get(target)
+      // The shown player is surely running: no long wait for it.
+      if (due && target === app && due.at - now > GIVE_BACK_RETRY_MS) due.at = now + GIVE_BACK_RETRY_MS
+      if (due && now < due.at) continue
+      this.giveBack(target, level)
     }
+  }
+
+  /**
+   * Gives a player turned down its volume back: on the cable, and anywhere else it's still at a
+   * whisper. Its record stays until the bridge says it found the player (see onRestored).
+   */
+  private giveBack(app: string, level: number): void {
+    const previous = this.giveBackAt.get(app)
+    const wait = previous ? Math.min(previous.wait * 2, GIVE_BACK_RETRY_MAX_MS) : GIVE_BACK_RETRY_MS
+    this.giveBackAt.set(app, { at: Date.now() + wait, wait })
+    if (!previous) log('music-eq', `giving ${app} its volume back (${Math.round(level * 100)}%)`)
+    this.options.media.restoreVolume(app, level)
   }
 
   /** The make-up gain off until the player is down again (and has been for `settle` ms). */
@@ -336,12 +382,14 @@ export class MusicEqController {
     }, ms)
   }
 
-  /** Sets a player's Windows volume, at most every VOLUME_RETRY_MS unless `now`. */
+  /**
+   * Sets a player's Windows volume on the cable only, at most every VOLUME_RETRY_MS unless `now`.
+   */
   private fixVolume(app: string, level: number, now: boolean): void {
     const at = Date.now()
     if (!now && at - (this.volumeFixedAt.get(app) ?? 0) < VOLUME_RETRY_MS) return
     this.volumeFixedAt.set(app, at)
-    this.options.setAppVolume(app, level)
+    this.options.media.whisperVolume(app, level)
   }
 
   private saveWhispering(app: string, level: number | null): void {
@@ -429,13 +477,17 @@ export class MusicEqController {
     this.ensureTick(false)
     if (this.settleTimer) clearTimeout(this.settleTimer)
     this.settleTimer = null
-    // Quitting with the player turned down: take it off the cable first (the bridge does the
-    // commands in order), then give it its volume back.
+    // Quitting with a player turned down: no make-up gain any more, take it off the cable (the
+    // bridge does the commands in order), then give every player turned down its volume back.
+    // Their records stay until a bridge confirms it, so the next run finishes what this one can't.
     const turnedDown = this.whisper ?? this.restoring
-    if (turnedDown) {
-      this.options.media.unroute('*')
-      this.options.setAppVolume(turnedDown.app, turnedDown.level)
-    }
+    if (this.request?.run) this.sendPipeline({ run: false, equalize: false, boost: 1, makeup: 1, ceiling: 1 })
+    if (turnedDown || this.routedApp) this.options.media.unroute('*')
+    const owed = { ...this.options.getWhispering() }
+    if (turnedDown) owed[turnedDown.app] = turnedDown.level
+    for (const [app, level] of Object.entries(owed)) this.options.media.restoreVolume(app, level)
+    this.whisper = null
+    this.restoring = null
   }
 
   // --- answers from the bridge --------------------------------------------------------------
@@ -456,6 +508,14 @@ export class MusicEqController {
       this.routeError = result.why ? `Couldn't send the music through VB-CABLE: ${result.why}` : "Couldn't send the music through VB-CABLE."
       this.retryAt = Date.now() + RETRY_MS
     }
+    this.update()
+  }
+
+  private onRestored(result: RouteResult): void {
+    // n is 0 when the player isn't running or has no sound yet: it's tried again later.
+    if (result.n <= 0 || this.whisper?.app === result.app || this.restoring?.app === result.app) return
+    if (this.options.getWhispering()[result.app] !== undefined) this.saveWhispering(result.app, null)
+    this.giveBackAt.delete(result.app)
     this.update()
   }
 

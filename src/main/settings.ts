@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { promises as fs, writeFileSync, renameSync } from 'node:fs'
 import path from 'node:path'
 import { DEFAULT_EQ, clamp, sanitizeEq } from '../shared/eq'
 import { DEFAULT_PLAYER_FILTER, sanitizePlayerFilter, type PlayerFilter } from '../shared/apps'
-import { DEFAULT_WIDGET_SETTINGS, type EqSettings, type PillPosition, type WidgetSettings } from '../shared/types'
+import { DEFAULT_WIDGET_SETTINGS, LYRICS_SIZES, type EqSettings, type PillPosition, type WidgetSettings } from '../shared/types'
 
 export interface StoredState {
   position: PillPosition | null
@@ -26,6 +27,11 @@ export interface StoredState {
    * crash, so the next start can put it right).
    */
   whispering: Record<string, number>
+  /**
+   * A random id for this installation, made once: LiriQo asks every app to send a stable one
+   * (it isn't a password and says nothing about the user).
+   */
+  clientId: string
 }
 
 function defaults(): StoredState {
@@ -40,7 +46,8 @@ function defaults(): StoredState {
     cableInstalledAt: null,
     routedApps: [],
     boosts: {},
-    whispering: {}
+    whispering: {},
+    clientId: randomUUID()
   }
 }
 
@@ -56,7 +63,10 @@ export function sanitizeWidgetSettings(input: unknown, base: WidgetSettings = DE
     hoverDelayMs: num(raw.hoverDelayMs, base.hoverDelayMs, 0, 2000),
     visualizer: typeof raw.visualizer === 'boolean' ? raw.visualizer : base.visualizer,
     demo: typeof raw.demo === 'boolean' ? raw.demo : base.demo,
-    onlineCovers: typeof raw.onlineCovers === 'boolean' ? raw.onlineCovers : base.onlineCovers
+    onlineCovers: typeof raw.onlineCovers === 'boolean' ? raw.onlineCovers : base.onlineCovers,
+    lyrics: typeof raw.lyrics === 'boolean' ? raw.lyrics : base.lyrics,
+    lyricsSize: typeof raw.lyricsSize === 'string' && Object.hasOwn(LYRICS_SIZES, raw.lyricsSize) ? raw.lyricsSize : base.lyricsSize,
+    lyricsSeeThrough: typeof raw.lyricsSeeThrough === 'boolean' ? raw.lyricsSeeThrough : base.lyricsSeeThrough
   }
 }
 
@@ -79,7 +89,8 @@ function sanitize(input: unknown): StoredState {
       ? raw.routedApps.filter((app): app is string => typeof app === 'string' && app.length > 0 && app.length < 400).slice(0, 10)
       : [],
     boosts: sanitizeBoosts(raw.boosts),
-    whispering: sanitizeLevels(raw.whispering)
+    whispering: sanitizeLevels(raw.whispering),
+    clientId: typeof raw.clientId === 'string' && /^[0-9a-f-]{36}$/i.test(raw.clientId) ? raw.clientId : randomUUID()
   }
 }
 
@@ -120,11 +131,15 @@ export class SettingsStore {
   }
 
   async load(): Promise<void> {
+    let saved: unknown = null
     try {
-      this.state = sanitize(JSON.parse(await fs.readFile(this.file, 'utf8')))
+      saved = JSON.parse(await fs.readFile(this.file, 'utf8'))
+      this.state = sanitize(saved)
     } catch {
       this.state = defaults()
     }
+    // A new installation id (first start, or a file from before it existed): keep it.
+    if ((saved as { clientId?: unknown } | null)?.clientId !== this.state.clientId) this.scheduleSave()
   }
 
   get(): StoredState {

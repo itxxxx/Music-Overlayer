@@ -1,7 +1,8 @@
 // Music Overlayer native helper.
 //
-// media-bridge.ps1 compiles this file once and keeps the result (see Initialize-Native), with
-// the C# compiler that comes with Windows (.NET Framework 4.x), so it must stay C# 5: no string
+// Built into media-bridge.exe with media-bridge.cs (scripts/build-bridge.mjs), and compiled by
+// media-bridge.ps1 when the app falls back to it (see Initialize-Native). Both use the C# compiler
+// that comes with Windows (.NET Framework 4.x), so it must stay C# 5: no string
 // interpolation, no ?. and no expression-bodied members. It talks to Windows audio through COM:
 //
 //   AudioApps     the per-app volume Windows keeps for each app (the volume mixer).
@@ -168,6 +169,8 @@ namespace MusicOverlayer
         {
             public int ProcessId;
             public string Process;
+            /// <summary>Endpoint id of the output device the session plays on.</summary>
+            public string DeviceId;
             public IAudioSessionControl2 Control;
             public ISimpleAudioVolume Volume;
         }
@@ -226,6 +229,14 @@ namespace MusicOverlayer
             new[] { "cider", "cider" },
         };
 
+        // Words in app ids that say nothing about which app it is ("Opera.Browser.Stable"): as a
+        // process name they would match another app ("browser" is Yandex's).
+        private static readonly string[] CommonParts =
+        {
+            "exe", "app", "application", "browser", "stable", "beta", "dev", "canary", "nightly",
+            "desktop", "player", "music", "media", "software", "inc", "ltd", "llc", "corp", "win32", "win64", "x64"
+        };
+
         // Firefox and its forks use a hash of their install folder as their app id.
         private static readonly string[] MozillaProcesses =
         {
@@ -255,6 +266,8 @@ namespace MusicOverlayer
                     try
                     {
                         if (devices.Item(d, out device) < 0 || device == null) continue;
+                        string deviceId;
+                        if (device.GetId(out deviceId) < 0) deviceId = null;
                         Guid iid = SessionManagerId;
                         if (device.Activate(ref iid, AllContexts, IntPtr.Zero, out managerObject) < 0 || managerObject == null) continue;
                         var manager = (IAudioSessionManager2)managerObject;
@@ -279,6 +292,7 @@ namespace MusicOverlayer
                             {
                                 ProcessId = processId,
                                 Process = name,
+                                DeviceId = deviceId,
                                 Control = control,
                                 Volume = control as ISimpleAudioVolume
                             });
@@ -380,12 +394,15 @@ namespace MusicOverlayer
                 names.Add(bare.Substring(bang + 1));
                 bare = bare.Substring(0, bang);
             }
-            // "C:\Program Files\App\app.exe" -> "app"
+            // "C:\Program Files\App\app.exe" -> "app". Only the file name is split into parts: the
+            // folders above it (the user's name, "Program Files", "Brave-Browser") would match
+            // unrelated processes.
             int slash = Math.Max(bare.LastIndexOf('\\'), bare.LastIndexOf('/'));
-            if (slash >= 0) names.Add(bare.Substring(slash + 1));
-            foreach (string part in bare.Split('.', '_', '-', ' ', '\\', '/'))
+            string leaf = slash >= 0 ? bare.Substring(slash + 1) : bare;
+            if (slash >= 0) names.Add(leaf);
+            foreach (string part in leaf.Split('.', '_', '-', ' '))
             {
-                if (part.Length >= 3) names.Add(part);
+                if (part.Length >= 3 && Array.IndexOf(CommonParts, part) < 0) names.Add(part);
             }
             if (IsHexId(appId)) names.AddRange(MozillaProcesses);
             string letters = Letters(appId);
@@ -470,6 +487,9 @@ namespace MusicOverlayer
                         matches = Match(appId);
                     }
                 }
+                // The sound of an app this overlay sent to another device comes from its session
+                // there: the one left on the old device keeps its own volume but plays nothing.
+                matches = OnRoutedDevice(matches);
                 // The loudest session that's playing (an app can have one per output device, each
                 // with its own volume), or the first one when none is playing.
                 Session best = null;
@@ -524,6 +544,81 @@ namespace MusicOverlayer
             {
                 return volume.SetMasterVolume(value, ref ownChanges);
             });
+        }
+
+        /// <summary>
+        /// Sets the app's volume only in its sessions on one output device (VB-CABLE): the overlay
+        /// turning a player down there. Its sessions on other devices keep their volume, so it
+        /// can never be left quiet on the speakers. Returns how many it set.
+        /// </summary>
+        public static int SetLevelOn(string appId, double level, string deviceId)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return 0;
+            float value = (float)Math.Max(0.0, Math.Min(1.0, level));
+            int changed = 0;
+            try
+            {
+                Refresh();
+                foreach (var session in Match(appId))
+                {
+                    if (session.Volume == null || !SameDevice(session.DeviceId, deviceId)) continue;
+                    if (session.Volume.SetMasterVolume(value, ref ownChanges) >= 0) changed++;
+                }
+            }
+            catch (Exception error)
+            {
+                LastError = error.Message;
+                Refresh();
+            }
+            return changed;
+        }
+
+        /// <summary>
+        /// Gives back a player the overlay turned down: its sessions on `deviceId` (VB-CABLE) go to
+        /// `level`, and so do any on other devices still at or below `lowest` (left there by an
+        /// earlier version, which turned down every session). A volume the user chose above that
+        /// is left alone. Returns how many sessions the app has (0: not running, or no sound yet).
+        /// </summary>
+        public static int Restore(string appId, double level, string deviceId, double lowest)
+        {
+            float value = (float)Math.Max(0.0, Math.Min(1.0, level));
+            int found = 0;
+            try
+            {
+                Refresh();
+                foreach (var session in Match(appId))
+                {
+                    if (session.Volume == null) continue;
+                    found++;
+                    float current;
+                    if (session.Volume.GetMasterVolume(out current) < 0) continue;
+                    bool onDevice = !string.IsNullOrEmpty(deviceId) && SameDevice(session.DeviceId, deviceId);
+                    if (onDevice || current <= lowest) session.Volume.SetMasterVolume(value, ref ownChanges);
+                }
+            }
+            catch (Exception error)
+            {
+                LastError = error.Message;
+                Refresh();
+            }
+            return found;
+        }
+
+        private static bool SameDevice(string a, string b)
+        {
+            return !string.IsNullOrEmpty(a) && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The sessions on the device each process was sent to, if there are any.</summary>
+        private static List<Session> OnRoutedDevice(List<Session> matches)
+        {
+            var routedOnes = new List<Session>();
+            foreach (var session in matches)
+            {
+                string endpoint = AudioRouting.EndpointOf(session.ProcessId);
+                if (endpoint != null && SameDevice(session.DeviceId, endpoint)) routedOnes.Add(session);
+            }
+            return routedOnes.Count > 0 ? routedOnes : matches;
         }
 
         public static int SetMuted(string appId, bool muted)
@@ -814,6 +909,7 @@ namespace MusicOverlayer
         private sealed class Routed
         {
             public string AppId;
+            public string EndpointId;
             public IntPtr Handle;
         }
 
@@ -958,7 +1054,7 @@ namespace MusicOverlayer
                     LastError = "Windows refused to move the app's sound (0x" + hr.ToString("X8") + ")";
                     continue;
                 }
-                routed[processId] = new Routed { AppId = appId, Handle = OpenProcess(WatchAccess, false, processId) };
+                routed[processId] = new Routed { AppId = appId, EndpointId = endpointId, Handle = OpenProcess(WatchAccess, false, processId) };
                 count++;
             }
             return count;
@@ -1015,6 +1111,13 @@ namespace MusicOverlayer
             }
             foreach (int processId in done) routed.Remove(processId);
             return exited.ToArray();
+        }
+
+        /// <summary>The endpoint id this overlay sent the process to, or null.</summary>
+        public static string EndpointOf(int processId)
+        {
+            Routed entry;
+            return routed.TryGetValue(processId, out entry) ? entry.EndpointId : null;
         }
 
         public static string[] RoutedApps()

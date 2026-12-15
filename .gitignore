@@ -2,6 +2,7 @@ node_modules/
 out/
 dist/
 *.log
+resources/media-bridge.exe
 .DS_Store
 COORDINATION.md
 src/renderer/src/components/audio-player-demo.tsx

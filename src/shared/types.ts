@@ -93,6 +93,11 @@ export interface HitRect {
   height: number
   /** The page's own width, to catch a page whose pixels aren't the window's. */
   viewWidth?: number
+  /**
+   * The lyrics floating by the pill: it takes the mouse too (hover, click), but the pointer
+   * resting on it mustn't open the card.
+   */
+  extra?: { x: number; y: number; width: number; height: number } | null
 }
 
 export interface WidgetSettings {
@@ -107,6 +112,24 @@ export interface WidgetSettings {
   demo: boolean
   /** Look up artwork by title and artist when a player shares none. */
   onlineCovers: boolean
+  /** Show the song's lyrics (from LRCLIB) under the pill and in the card. */
+  lyrics: boolean
+  /** How big the lyrics' words are, everywhere they show. */
+  lyricsSize: LyricsSize
+  /** The big lyrics view without the card behind it: only the words, over whatever is on screen. */
+  lyricsSeeThrough: boolean
+}
+
+export type LyricsSize = 'small' | 'normal' | 'large' | 'xlarge' | 'huge' | 'giant'
+
+/** The lyrics' sizes, smallest first: what the menu calls them and how much bigger the words get. */
+export const LYRICS_SIZES: Record<LyricsSize, { label: string; scale: number }> = {
+  small: { label: 'Small', scale: 0.85 },
+  normal: { label: 'Normal', scale: 1 },
+  large: { label: 'Large', scale: 1.2 },
+  xlarge: { label: 'Extra large', scale: 1.45 },
+  huge: { label: 'Huge', scale: 1.75 },
+  giant: { label: 'Giant', scale: 2.1 }
 }
 
 export interface EqUserPreset {
@@ -207,6 +230,61 @@ export type UpdateStatus =
 
 export type WidgetCommand = 'open-eq' | 'expand'
 
+/** What the lyrics lookup is asked for: the shown track. */
+export interface LyricsQuery {
+  title: string
+  artist: string
+  album: string
+  /** 0 when the player doesn't publish a timeline. */
+  durationMs: number
+}
+
+export interface LyricLine {
+  /** When the line starts. 0 for every line of lyrics that aren't synced. */
+  timeMs: number
+  /** Empty for a pause between verses. */
+  text: string
+}
+
+/** Lyrics from LRCLIB (lrclib.net) for one track. */
+export interface LyricsResult {
+  /** "none": nothing found; "error": couldn't ask (offline, say), worth asking again later. */
+  status: 'found' | 'instrumental' | 'none' | 'error'
+  /** Lines come with times (Spotify-style lyrics); otherwise they're plain text. */
+  synced: boolean
+  lines: LyricLine[]
+  /**
+   * Set when no song matched for sure (a SoundCloud upload under the uploader's name, say) and
+   * these are the closest match's lyrics: the song and artist they are for.
+   */
+  guess?: { title: string; artist: string }
+  /** Where the lyrics come from, shown under them (Unison asks for the submitter too). */
+  credit?: LyricsCredit
+  /** The song the lyrics belong to: its length and tempo tell how fast an edit of it plays. */
+  song?: LyricsSong
+  /** The title says it's a sped up or slowed edit ("sped up", "nightcore"...). */
+  speedEdit?: boolean
+}
+
+/** The song behind a lyric, each figure if known. */
+export interface LyricsSong {
+  title: string
+  artist: string
+  /** The length of the version the lyrics' times are for (seconds). */
+  durationS: number | null
+  /** The original release's tempo (BPM) and length (seconds), from Deezer. */
+  bpm: number | null
+  bpmDurationS?: number | null
+}
+
+/** A lyrics credit: "Lyrics from <source> · submitted by <by>", each linked when it has a page. */
+export interface LyricsCredit {
+  source: string
+  sourceUrl?: string
+  by?: string
+  byUrl?: string
+}
+
 export interface InitialState {
   platform: string
   settings: WidgetSettings
@@ -249,5 +327,8 @@ export const DEFAULT_WIDGET_SETTINGS: WidgetSettings = {
   hoverDelayMs: 300,
   visualizer: true,
   demo: false,
-  onlineCovers: false
+  onlineCovers: false,
+  lyrics: false,
+  lyricsSize: 'normal',
+  lyricsSeeThrough: false
 }

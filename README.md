@@ -20,6 +20,16 @@ To uninstall, go to Windows Settings → Apps → Installed apps → Music Overl
 
 Music Overlayer needs 64-bit Windows 10 or 11.
 
+## What's new in 1.4.0
+
+- **Lyrics.** Turn on **Lyrics** in the tray menu, or with the mic button on the cover. They come from LRCLIB, Unison and LiriQo. The line being sung shows under the cover when the card is open, and floats above or below the pill when it's closed. Hover it to make it stand out, and click it to open all the lyrics. See [Lyrics](#lyrics).
+- **Lyrics size.** Tray → **Lyrics size** goes from Small to Giant, and the line under the pill is bigger to start with.
+- **See-through lyrics.** The big lyrics view can drop the card behind it and show only the words over your screen: the button next to ✕, or tray → **See-through lyrics view**.
+- **Lighter media helper.** The helper that reads your players is now a small program instead of a PowerShell script: about 60 MB less memory, and it's ready almost at once.
+- **Sped-up and slowed versions stay in time.** The lyrics follow the speed of the version that's playing, found from its length or its beat.
+- **Better matching for re-uploads.** Titles written "Song - Artist", or with the uploader as the artist, now find the right song much more often.
+- **Browsers no longer stay at 1%.** With the equalizer or the volume boost on, a browser could be left at 1% in the Windows volume mixer after closing Music Overlayer, sometimes another browser than the one playing. Now only its sound going into VB-CABLE is turned down, and Music Overlayer gives every player its volume back, also when you quit. A browser left at 1% by 1.3.0 gets its volume back the next time Music Overlayer runs.
+
 ## What's new in 1.3.0
 
 - **No more music twice on screen share.** When you share your screen on Discord with the music-only equalizer on (or the volume above 100%), viewers used to hear your music twice. Now they hear it once, equalized, just like you. There's nothing to turn on. See [Troubleshooting](#troubleshooting).
@@ -67,6 +77,19 @@ To update, run the install command again.
 | Update | When a new version is ready, click **Restart to update** at the bottom of the card. The tray menu also has **Check for updates**. |
 | See how much CPU and memory it uses | Open the tray menu: the line under the name is the total for everything Music Overlayer runs |
 
+## Lyrics
+
+Turn on **Lyrics** in the tray menu, or click the mic button on the cover. They're looked up by title and artist on [LRCLIB](https://lrclib.net), a free lyrics database. When it has none, or only lyrics without timing, Music Overlayer asks [Unison](https://unison.betterlyrics.org) (lyrics synced by its community) and then [LiriQo](https://github.com/AlFarrizi-Studio/LiriQo) (Apple Music, Musixmatch, NetEase and more). Under the last line, all the lyrics say where they came from, and for Unison who submitted them.
+
+- **Card open:** the line being sung shows under the cover, one at a time. A long line goes onto a second line.
+- **Card closed:** the line floats under the pill, or above it when the pill is near the bottom of the screen.
+- **All the lyrics:** click the line. The line being sung lights up and the rest follow it. Click a line to jump there in the song. Click × to go back.
+- **Out of sync?** At the bottom of all the lyrics, **‹ Later** and **Sooner ›** move them a quarter second at a time (hold to keep going). Click the middle to put them back. It's remembered for each song.
+- **Size:** tray → **Lyrics size**, from Small to Giant.
+- **See-through:** the button next to ✕ in the big view (or tray → **See-through lyrics view**) hides the card behind the words. Hovering shows a hint of it again.
+
+On SoundCloud and other uploads, the artist is often the person who uploaded the song, not the singer. Music Overlayer then looks the song up by its name, and when several songs share it, uses the closest match (Apple's iTunes Search says which one is most popular). All the lyrics then show **Closest match** with the song it picked. Sped-up and slowed versions are matched automatically. When the title says it's sped up or slowed, the lyrics are stretched by how much shorter or longer the upload is than the song. When the lengths can't tell (an upload that doesn't say it's an edit, or a player that reports the wrong length), Music Overlayer listens to the beat for 10 to 25 seconds and compares it with the original song's tempo from Deezer. All the lyrics then say, for example, **Sped up · timed for 1.25× speed**.
+
 ## Music only
 
 Music Overlayer shows music apps and browser tabs. Discord, games, Teams and every other app are ignored.
@@ -93,7 +116,7 @@ Some things to know:
 - For a browser tab, the whole browser goes through the equalizer, because Windows treats the browser as one app.
 - The music gets a small delay, about the time it takes to blink. You won't notice it in music; a video may look very slightly out of sync.
 - When Music Overlayer is closed, or the music stays paused for 20 seconds, the player goes back to playing straight to your speakers, without the equalizer.
-- While the equalizer works, the Windows volume mixer shows the player at 1% (or 5%). That's on purpose: the player itself plays very quietly and Music Overlayer turns it back up to the volume you chose, so a screen share only gets the music once. Use the overlay's volume slider as usual; if you change the player's volume in the Windows mixer, Music Overlayer turns it back down. The player gets its own volume back when the equalizer stops.
+- While the equalizer works, the Windows volume mixer shows the player at 1% (or 5%) on **CABLE Input**. That's on purpose: the player itself plays very quietly and Music Overlayer turns it back up to the volume you chose, so a screen share only gets the music once. Use the overlay's volume slider as usual; if you change the player's volume in the Windows mixer, Music Overlayer turns it back down. The player gets its own volume back when the equalizer stops.
 - While the equalizer works, Windows shows Music Overlayer as using a microphone. That's VB-CABLE's recording side, which carries your music. Nothing is recorded or saved.
 
 **Everything** changes all the sound on your speakers or headphones, including voices in Discord calls and games. It uses **Equalizer APO** (free, open source), which the panel offers to set up the same way. Then:
@@ -142,13 +165,16 @@ It should recover by itself, within a minute at most. If it doesn't, use tray �
 It switches when another player starts playing. Click the player name on the cover to go back; it then stays on that player until you start a different one.
 
 **The overlay says "Can't read Windows media right now".**
-The message under it gives the reason. It usually means a security policy or antivirus on this PC is blocking PowerShell scripts.
+The message under it gives the reason. It usually means a security policy or antivirus on this PC is blocking the app's media helper (`media-bridge.exe`) and PowerShell scripts, which it falls back to.
 
 **A player doesn't show up.**
 Tray → **Players** lists every app that reported media. Tick it there. In Firefox, also check that `media.hardwaremediakeys.enabled` is `true` in `about:config`.
 
 **The timeline is greyed out, or shuffle and repeat are missing.**
 That player doesn't let other apps use them. Browsers and Apple Music don't offer shuffle or repeat to other apps, so the card leaves those buttons out. SoundCloud and YouTube Music have them on their own page, but a browser can't pass them on to Windows.
+
+**There are no lyrics, or the wrong ones.**
+Not every song has lyrics in LRCLIB, Unison or LiriQo. With a SoundCloud or YouTube upload, a title like "Singer - Song" finds them most reliably. If **Closest match** shows the wrong song, the upload's name didn't say enough to tell it apart.
 
 **There's no cover art.**
 Some players don't share their artwork with Windows. Tray → **Find missing covers online** looks it up by title and artist on Apple's iTunes Search. It's off until you turn it on.
@@ -157,13 +183,13 @@ Some players don't share their artwork with Windows. Tray → **Find missing cov
 VB-CABLE's recording side counts as a microphone. In Windows Settings → Privacy → Microphone, turn on **Let desktop apps access your microphone**.
 
 **A player is silent or very quiet.**
-If Music Overlayer was closed unexpectedly while the equalizer worked, the player may still be sending its sound to VB-CABLE, or still be turned down to 1% in the Windows volume mixer. Start Music Overlayer again and it puts both back. You can also turn the player up in the volume mixer yourself, or reset it in Windows Settings → System → Sound → Volume mixer → **Reset**.
+If Music Overlayer was closed unexpectedly while the equalizer worked, the player may still be sending its sound to VB-CABLE, or still be turned down to 1% in the Windows volume mixer. Start Music Overlayer again and it puts both back, even for a player it isn't showing. You can also turn the player up in the volume mixer yourself, or reset it in Windows Settings → System → Sound → Volume mixer → **Reset**.
 
 **There's no volume slider.**
 The slider only shows when the player appears in the Windows volume mixer. Play something in it and it shows up.
 
 **Task Manager lists Music Overlayer several times.**
-Like every app built on Chromium, it runs as a few small processes, and Windows only groups them under one entry for apps with a taskbar button. The overlay deliberately has none. The tray menu shows the total for all of them, including its PowerShell helper (listed as "Windows PowerShell").
+Like every app built on Chromium, it runs as a few small processes, and Windows only groups them under one entry for apps with a taskbar button. The overlay deliberately has none. The tray menu shows the total for all of them, including its media helper (listed as "media-bridge.exe").
 
 **The volume slider stops at 100%.**
 Going higher needs VB-CABLE. Open the equalizer and click **Set up**, then restart Windows. Hover over the slider to see what's missing.

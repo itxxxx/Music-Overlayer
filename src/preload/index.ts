@@ -39,6 +39,13 @@ const api: WidgetApi = {
   requestAudioCapture: () => ipcRenderer.send('audio:start'),
   reportNoSystemAudio: () => ipcRenderer.send('audio:no-system-audio'),
 
+  lyrics: {
+    find: (query) => ipcRenderer.invoke('lyrics:find', query),
+    setEnabled: (enabled) => ipcRenderer.send('lyrics:enabled', enabled === true),
+    setSeeThrough: (on) => ipcRenderer.send('lyrics:see-through', on === true),
+    openCredit: (url) => ipcRenderer.send('lyrics:open-credit', String(url))
+  },
+
   eq: {
     apply: (settings) => ipcRenderer.invoke('eq:apply', settings),
     install: () => ipcRenderer.invoke('eq:install'),

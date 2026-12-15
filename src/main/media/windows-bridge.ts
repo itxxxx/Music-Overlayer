@@ -31,7 +31,7 @@ export interface RawSession {
 }
 
 type BridgeMessage =
-  | { t: 'hello'; ps: string; os: string }
+  | { t: 'hello'; bridge?: 'exe'; ps?: string; clr?: string; os: string }
   | { t: 'native'; ok: boolean; message?: string; from?: string; ms?: number }
   | { t: 'ready' }
   | { t: 'state'; n: number; s: RawSession | null }
@@ -39,6 +39,7 @@ type BridgeMessage =
   | { t: 'cable'; id: string | null; routing: boolean; bits?: number; why?: string }
   | ({ t: 'routed' } & RouteResult)
   | ({ t: 'unrouted' } & RouteResult)
+  | { t: 'restored'; app: string; n: number }
   | { t: 'ack'; cmd: string; ok: boolean }
   | { t: 'error'; message: string }
   | { t: 'fatal'; message: string }
@@ -93,6 +94,11 @@ const READY_TIMEOUT_MS = 45_000
 const SILENCE_TIMEOUT_MS = 40_000
 const WATCHDOG_MS = 5000
 
+/** On quit, the bridge gets this long to finish its last commands before it's killed. */
+const STOP_TIMEOUT_MS = 2000
+
+const levelText = (level: number): string => Math.min(1, Math.max(0, level)).toFixed(3)
+
 /** Bridge command names that the UI cares about when a player turns them down. */
 const REFUSABLE = new Set<MediaCommand['type']>(['shuffle', 'repeat', 'volume', 'mute'])
 
@@ -113,7 +119,7 @@ export function toCommandLine(command: MediaCommand, timelineStartMs: number): s
     case 'repeat':
       return `repeat ${Math.max(0, REPEAT.indexOf(command.value))}`
     case 'volume': {
-      const level = Math.min(1, Math.max(0, command.value)).toFixed(3)
+      const level = levelText(command.value)
       return command.app ? `volume ${level} ${Buffer.from(command.app, 'utf8').toString('base64')}` : `volume ${level}`
     }
     case 'mute':
@@ -137,6 +143,8 @@ export class WindowsMediaBridge extends MediaSource {
   private launchedAt = 0
   private lastLineAt = 0
   private ready = false
+  /** media-bridge.exe couldn't start or died before it was ready: use the PowerShell bridge. */
+  private programFailed = false
   private watchdog: NodeJS.Timeout | null = null
   /** The last two usage reports, to work out the CPU share between them. */
   private usageReports: { at: number; cpuMs: number; memKb: number }[] = []
@@ -170,6 +178,14 @@ export class WindowsMediaBridge extends MediaSource {
     this.write(appId === '*' ? 'unroute *' : `unroute ${Buffer.from(appId, 'utf8').toString('base64')}`)
   }
 
+  whisperVolume(appId: string, level: number): void {
+    this.write(`whisper ${levelText(level)} ${Buffer.from(appId, 'utf8').toString('base64')}`)
+  }
+
+  restoreVolume(appId: string, level: number): void {
+    this.write(`restore ${levelText(level)} ${Buffer.from(appId, 'utf8').toString('base64')}`)
+  }
+
   private write(line: string): void {
     if (!this.child) return
     try {
@@ -186,7 +202,12 @@ export class WindowsMediaBridge extends MediaSource {
     this.launch()
   }
 
-  stop(): void {
+  /**
+   * Closing its input makes the bridge do what it was still sent (a player's volume given back,
+   * say), send every routed player back to the default device and exit. Resolves once it has,
+   * or once it's been killed for taking longer than STOP_TIMEOUT_MS.
+   */
+  stop(): Promise<void> {
     this.running = false
     if (this.restartTimer) clearTimeout(this.restartTimer)
     this.restartTimer = null
@@ -194,37 +215,35 @@ export class WindowsMediaBridge extends MediaSource {
     this.watchdog = null
     const child = this.child
     this.child = null
-    if (!child) return
-    try {
-      child.stdin.end()
-    } catch {
-      // already closed
-    }
-    setTimeout(() => {
-      if (child.exitCode === null) child.kill()
-    }, 1500).unref()
+    if (!child || child.exitCode !== null) return Promise.resolve()
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (child.exitCode === null) child.kill()
+        resolve()
+      }, STOP_TIMEOUT_MS)
+      child.once('exit', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      try {
+        child.stdin.end()
+      } catch {
+        // already closed
+      }
+    })
   }
 
   command(command: MediaCommand): void {
     this.write(toCommandLine(command, this.timelineStartMs))
   }
 
-  private launch(): void {
-    const script = resourcePath('media-bridge.ps1')
-    if (!existsSync(script)) {
-      this.emit('status', { state: 'error', message: `Missing ${script}` })
-      return
-    }
-    const bundled = systemExecutable('System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const powershell = existsSync(bundled) ? bundled : 'powershell.exe'
-    const args = [
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      script,
+  /**
+   * media-bridge.exe (a small compiled program, about 25 MB of memory), else the same bridge as a
+   * PowerShell script (about 90 MB, and seconds to start): a copy of the app built without the
+   * program, or one whose program won't start, still works.
+   */
+  private bridgeCommand(): { file: string; args: string[] } | null {
+    const options = [
       // Once a second while music plays (the widget moves the timeline by itself in between;
       // a click on its buttons gets an answer straight away), every 2 s otherwise.
       '-PollMs',
@@ -234,12 +253,29 @@ export class WindowsMediaBridge extends MediaSource {
       '-Filter',
       encodeFilter(this.filter)
     ]
+    const program = resourcePath('media-bridge.exe')
+    if (!this.programFailed && existsSync(program)) return { file: program, args: options }
+    const script = resourcePath('media-bridge.ps1')
+    if (!existsSync(script)) return null
+    const bundled = systemExecutable('System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const powershell = existsSync(bundled) ? bundled : 'powershell.exe'
+    return { file: powershell, args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, ...options] }
+  }
+
+  private launch(): void {
+    const command = this.bridgeCommand()
+    if (!command) {
+      this.emit('status', { state: 'error', message: `Missing ${resourcePath('media-bridge.ps1')}` })
+      return
+    }
+    const usingProgram = command.file.toLowerCase().endsWith('media-bridge.exe')
 
     let child: ChildProcessWithoutNullStreams
     try {
-      child = spawn(powershell, args, { windowsHide: true })
+      child = spawn(command.file, command.args, { windowsHide: true })
     } catch (error) {
-      this.scheduleRestart(`Couldn't start PowerShell: ${(error as Error).message}`)
+      if (usingProgram) this.programFailed = true
+      this.scheduleRestart(`Couldn't start the media bridge: ${(error as Error).message}`)
       return
     }
     this.child = child
@@ -269,7 +305,9 @@ export class WindowsMediaBridge extends MediaSource {
     child.on('error', (error) => {
       if (this.child !== child) return
       this.child = null
-      this.scheduleRestart(`Couldn't start PowerShell: ${error.message}`)
+      // Blocked or damaged (an antivirus, say): the PowerShell bridge from now on.
+      if (usingProgram) this.programFailed = true
+      this.scheduleRestart(`Couldn't start the media bridge: ${error.message}`)
     })
     child.on('exit', (code) => {
       if (this.child !== child) return
@@ -280,6 +318,11 @@ export class WindowsMediaBridge extends MediaSource {
         // Media controls aren't available on this PC; try again much later.
         this.scheduleRestart(fatal ?? 'Windows media controls are not available.', 60_000, 'unsupported')
         return
+      }
+      // The program dying before it ever got ready: the PowerShell bridge from now on.
+      if (usingProgram && !this.ready) {
+        this.programFailed = true
+        log('bridge', 'media-bridge.exe stopped before it was ready; using the PowerShell bridge')
       }
       const detail = stderr.trim().split(/\r?\n/).slice(-3).join(' ')
       this.scheduleRestart(detail || `The media bridge stopped (exit code ${code}).`)
@@ -299,7 +342,8 @@ export class WindowsMediaBridge extends MediaSource {
   private handle(message: BridgeMessage): void {
     switch (message.t) {
       case 'hello':
-        log('bridge', `Windows PowerShell ${message.ps} on Windows ${message.os}`)
+        if (message.bridge === 'exe') log('bridge', `media-bridge.exe (.NET ${message.clr ?? '?'}) on Windows ${message.os}`)
+        else log('bridge', `Windows PowerShell ${message.ps} on Windows ${message.os}`)
         break
       case 'native':
         if (message.ok) log('bridge', `native helper loaded (${message.from ?? '?'}, ${message.ms ?? '?'} ms)`)
@@ -350,6 +394,12 @@ export class WindowsMediaBridge extends MediaSource {
         if (message.exited) result.exited = true
         log('bridge', `${message.t} ${result.app}: ${result.n} process(es)${result.why ? `, ${result.why}` : ''}${result.exited ? ' (it quit)' : ''}`)
         this.emit(message.t, result)
+        break
+      }
+      case 'restored': {
+        const result: RouteResult = { app: String(message.app ?? ''), n: Number(message.n) || 0 }
+        log('bridge', `restored ${result.app}: ${result.n} audio session(s)`)
+        this.emit('restored', result)
         break
       }
       case 'error':

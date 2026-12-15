@@ -214,7 +214,14 @@ export class WidgetWindow {
       const ratio = this.win.getBounds().width / rect.viewWidth
       if (ratio > 0.25 && ratio < 4 && Math.abs(ratio - 1) > 0.01) scale = ratio
     }
-    this.hitRect = { x: rect.x * scale, y: rect.y * scale, width: rect.width * scale, height: rect.height * scale }
+    const extra = rect.extra && [rect.extra.x, rect.extra.y, rect.extra.width, rect.extra.height].every(valid) ? rect.extra : null
+    this.hitRect = {
+      x: rect.x * scale,
+      y: rect.y * scale,
+      width: rect.width * scale,
+      height: rect.height * scale,
+      extra: extra && { x: extra.x * scale, y: extra.y * scale, width: extra.width * scale, height: extra.height * scale }
+    }
   }
 
   setPointerActive(active: boolean): void {
@@ -413,6 +420,19 @@ export class WidgetWindow {
     const dx = Math.max(left - point.x, 0, point.x - (left + rect.width))
     const dy = Math.max(top - point.y, 0, point.y - (top + rect.height))
     const inside = dx <= 2 && dy <= 2
+
+    // The lyrics floating by the pill take the mouse (to be hovered and clicked), but resting
+    // on them doesn't open the card: no "enter" for the page.
+    const extra = rect.extra
+    if (!inside && extra) {
+      const ex = bounds.x + extra.x
+      const ey = bounds.y + extra.y
+      if (point.x >= ex - 2 && point.x <= ex + extra.width + 2 && point.y >= ey - 2 && point.y <= ey + extra.height + 2) {
+        this.outsideSince = 0
+        if (!this.interactive) this.setInteractive(true)
+        return POLL_NEAR_MS
+      }
+    }
 
     if (inside) {
       this.outsideSince = 0

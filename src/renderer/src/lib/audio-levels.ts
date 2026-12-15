@@ -57,6 +57,47 @@ class AudioLevels {
   private backToBack = false
   /** The music-only equalizer's own analyser: just the music, no capture needed. */
   private external: AnalyserNode | null = null
+  /** Told when `tap` changes (see there). */
+  private readonly tapListeners = new Set<() => void>()
+  /** Others than the bars that need the audio now (the lyrics' tempo match). */
+  private captureRequests = 0
+
+  /**
+   * The node the music passes through now, for others to listen to (connect to it, don't
+   * change it): the music-only equalizer's analyser, else the system-audio capture's, else null.
+   * Its context can be suspended while nothing plays.
+   */
+  get tap(): AnalyserNode | null {
+    return this.external ?? this.live?.analyser ?? null
+  }
+
+  /** Calls `listener` whenever `tap` changes. Returns the way to stop. */
+  onTapChange(listener: () => void): () => void {
+    this.tapListeners.add(listener)
+    return () => {
+      this.tapListeners.delete(listener)
+    }
+  }
+
+  private tapChanged(): void {
+    for (const listener of this.tapListeners) listener()
+  }
+
+  /**
+   * Something besides the bars needs the audio for a while: start the capture if there is none
+   * (the main process may still refuse, e.g. with the visualizer turned off). Returns the way to
+   * say it's no longer needed.
+   */
+  requestCapture(): () => void {
+    this.captureRequests++
+    if (!this.live && !this.external && !this.starting) this.onWantLive?.()
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.captureRequests = Math.max(0, this.captureRequests - 1)
+    }
+  }
 
   setPlaying(playing: boolean): void {
     if (playing === this.playing) return
@@ -96,6 +137,7 @@ class AudioLevels {
     this.external = analyser
     if (analyser) this.stopLive()
     else this.onWantLive?.()
+    this.tapChanged()
   }
 
   /** At most this many frames per second (the display may refresh faster). */
@@ -172,6 +214,7 @@ class AudioLevels {
     step('visualizer', 'stopped listening')
     live.stream.getTracks().forEach((track) => track.stop())
     void live.context.close().catch(() => undefined)
+    this.tapChanged()
   }
 
   subscribe(listener: Listener): () => void {
@@ -235,6 +278,7 @@ class AudioLevels {
         this.onLiveEnded?.()
       })
       this.live = { context, analyser, stream }
+      this.tapChanged()
       if (!this.playing) this.scheduleIdle()
       step('visualizer', 'listening')
       return true

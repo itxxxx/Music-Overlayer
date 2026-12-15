@@ -34,12 +34,15 @@
     {"t":"fatal","message":"..."}                   the script then exits with code 3
 
     {"t":"apps","ids":["Spotify.exe","Discord"]}    every app with a session, shown or not
+    {"t":"restored","app":"Opera","n":2}            answer to "restore": how many audio sessions the app has (0: none yet)
     {"t":"usage","cpuMs":1234,"memKb":45678}        every 5 s: this process's CPU time so far and private memory
 
   Input: one command per line on stdin
     toggle | play | pause | next | prev | stop | seek <ms> | shuffle <0|1> | repeat <0|1|2>
     volume <0-1> | mute <0|1>                       the shown player's volume-mixer level
     volume <0-1> <base64 app id>                    the same for a given player
+    whisper <0-1> <base64 app id>                   a player's level on VB-CABLE only (its other devices keep theirs)
+    restore <0-1> <base64 app id>                   give back a player turned down: answers {"t":"restored","app":...,"n":<sessions>}
     cable                                           look for VB-CABLE again
     route <endpoint id>                             send the shown player's sound to that device
     unroute <base64 app id> | unroute *             send it (or everything routed) back to the default
@@ -717,6 +720,8 @@ function Update-Sessions {
 
 $script:lastCableJson = ''
 $script:cableCheckedAt = [DateTime]::MinValue
+# CABLE Input's endpoint id from the last check, for "whisper" and "restore".
+$script:cableId = $null
 # -IfChanged: only when something changed since the last report (the 10-second re-check, which
 # notices VB-CABLE installed, removed or switched between 16 and 24 bit in Sound settings).
 function Send-CableStatus([switch]$IfChanged) {
@@ -732,6 +737,7 @@ function Send-CableStatus([switch]$IfChanged) {
     if ($id) {
       try { $bits = [MusicOverlayer.AudioDevices]::CableBits() } catch { $bits = 0 }
     }
+    $script:cableId = $id
   } else {
     $why = $script:nativeError
   }
@@ -808,6 +814,23 @@ function Invoke-MediaCommand([string]$Line) {
     }
     $app = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($argument))
     Send-Routed 'unrouted' $app ([MusicOverlayer.AudioRouting]::Unroute($app))
+    return
+  }
+  if ($name -eq 'whisper' -or $name -eq 'restore') {
+    # The overlay turning a player down on VB-CABLE, or giving its volume back. Only the cable's
+    # sessions are turned down, so the player's volume on the speakers is never touched (see
+    # AudioApps.SetLevelOn and AudioApps.Restore).
+    if ($parts.Count -lt 3 -or -not $parts[2]) { return }
+    $app = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[2]))
+    $level = [double]::Parse($argument, [System.Globalization.CultureInfo]::InvariantCulture)
+    $count = 0
+    if ($script:native) {
+      if ($name -eq 'whisper') { $count = [MusicOverlayer.AudioApps]::SetLevelOn($app, $level, [string]$script:cableId) }
+      else { $count = [MusicOverlayer.AudioApps]::Restore($app, $level, [string]$script:cableId, 0.065) }
+    }
+    $script:lastStateJson = ''
+    if ($name -eq 'restore') { Send-Json ([ordered]@{ t = 'restored'; app = $app; n = $count }) }
+    else { Send-Ack $name ($count -gt 0) }
     return
   }
   if ($name -eq 'volume' -or $name -eq 'mute') {

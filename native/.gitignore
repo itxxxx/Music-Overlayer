@@ -1,0 +1,4 @@
+/target/
+# Settings and a helper for one particular PC.
+/.cargo/
+/cargo.sh

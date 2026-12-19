@@ -20,6 +20,8 @@ To uninstall, go to Windows Settings → Apps → Installed apps → Music Overl
 
 Music Overlayer needs 64-bit Windows 10 or 11.
 
+There's also a lighter [Rust version](native/README.md), with custom backgrounds and a beat reaction.
+
 ## What's new in 1.4.0
 
 - **Lyrics.** Turn on **Lyrics** in the tray menu, or with the mic button on the cover. They come from LRCLIB, Unison and LiriQo. The line being sung shows under the cover when the card is open, and floats above or below the pill when it's closed. Hover it to make it stand out, and click it to open all the lyrics. See [Lyrics](#lyrics).

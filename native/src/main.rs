@@ -4,6 +4,7 @@
 mod audio;
 mod background;
 mod eq;
+mod install;
 mod instance;
 mod log;
 mod lyrics;
@@ -22,6 +23,13 @@ fn main() -> eframe::Result {
     std::panic::set_hook(Box::new(|info| log::log("crash", &info.to_string())));
     // The demo runs beside the real one and leaves it alone.
     let demo = std::env::var("MUSIC_OVERLAYER_DEMO").is_ok_and(|v| v == "1");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Started as an installer: by the install command, or by the old version's updater.
+    if !demo && let Some(asked) = install::asked(&args) {
+        log::log("app", &format!("installing ({asked:?})"));
+        install::run(asked);
+        return Ok(());
+    }
     if !demo && std::env::args().any(|arg| arg == instance::QUIT) {
         let running = instance::ask_to_quit();
         log::log("app", if running { "asked the running one to quit" } else { "asked to quit: none is running" });

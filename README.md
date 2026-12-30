@@ -18,13 +18,20 @@ irm https://raw.githubusercontent.com/itxxxx/Music-Overlayer/main/install.ps1 | 
 
 This installs Music Overlayer for your account (no admin needed), adds it to the Start menu, offers to set up the equalizer (VB-CABLE) and starts the app. Running the same command again updates it. To uninstall, go to Windows Settings → Apps → Installed apps → Music Overlayer.
 
-Or download `MusicOverlayer-1.1.0.exe` from the [latest release](https://github.com/itxxxx/Music-Overlayer/releases/latest), put it in any folder and open it. The file isn't signed, so Windows may show "Windows protected your PC" the first time: click **More info** → **Run anyway**.
+Or download `MusicOverlayer-2.0.0.exe` from the [latest release](https://github.com/itxxxx/Music-Overlayer/releases/latest), open it and it runs from where it is (open it with `--install` to install it as the command does). The file isn't signed, so Windows may show "Windows protected your PC" the first time: click **More info** → **Run anyway**.
 
 It needs 64-bit Windows 10 or 11. Its settings are in `%APPDATA%\Music Overlayer Native`.
 
 ### Coming from 1.4.0 or before
 
-Those were the Electron version, which is described in [ELECTRON.md](ELECTRON.md) and stays on the [1.4.0 release](https://github.com/itxxxx/Music-Overlayer/releases/tag/v1.4.0). This version is a separate program with its own settings. Run only one of them at a time, since both use VB-CABLE; you can remove the old one in Installed apps.
+Those were the Electron version, described in [ELECTRON.md](ELECTRON.md). An installed copy updates itself to this version like to any other: click **Restart to update to 2.0.0** on the card or in the tray menu. It installs this version, removes the Electron one and starts. Your settings don't carry over, so the equalizer, presets and look start fresh. The portable Electron version can't update itself: download this one instead.
+
+If you installed this version yourself while the Electron one is still there, run only one of them at a time, since both use VB-CABLE. You can remove the old one in Installed apps.
+
+## What's new in 2.0.0
+
+- **The Electron version updates to this one.** Installed copies of 1.4.0 and before find this version and install it on their own, removing themselves.
+- **One installer.** The install command and the Electron version's update both use the exe's own install: a Start menu shortcut and an entry in Installed apps, whose uninstall lets players get their volume back first.
 
 ## What's new in 1.1.0
 

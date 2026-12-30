@@ -42,50 +42,17 @@
   $asset = $release.assets | Where-Object { $_.name -match '^MusicOverlayer.*\.exe$' } | Select-Object -First 1
   if (-not $asset) { throw "The latest release ($($release.tag_name)) has no Music Overlayer .exe attached." }
 
-  # 2. Download, then put it in place of the one there (per user, no admin)
-  $folder = Join-Path $env:LOCALAPPDATA "Programs\$AppName Native"
-  $exe = Join-Path $folder 'MusicOverlayer.exe'
+  # 2. Download, and let it install itself: in %LOCALAPPDATA%\Programs, with a Start menu
+  # shortcut and an entry in Installed apps. A copy already running is asked to quit first, so
+  # players get their volume and device back.
   $download = Join-Path $env:TEMP $asset.name
   Write-Step "Downloading $AppName $($release.tag_name)"
   Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $download -UseBasicParsing
-
-  if (Test-Path -LiteralPath $exe) {
-    # Asked to quit, it gives players back their volume and device first.
-    Start-Process -FilePath $exe -ArgumentList '--quit' -Wait
-    for ($i = 0; $i -lt 40 -and (Get-Process | Where-Object { $_.Path -eq $exe }); $i++) { Start-Sleep -Milliseconds 250 }
-    Get-Process | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
-  }
   Write-Step "Installing $AppName"
-  $null = New-Item -ItemType Directory -Path $folder -Force
-  Move-Item -LiteralPath $download -Destination $exe -Force
-
-  # A Start menu shortcut, and an entry in Installed apps to remove it
-  $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$AppName.lnk"
-  $shell = New-Object -ComObject WScript.Shell
-  $link = $shell.CreateShortcut($shortcut)
-  $link.TargetPath = $exe
-  $link.WorkingDirectory = $folder
-  $link.Save()
-  $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicOverlayerNative'
-  # Quoted for the command below: a name like O'Brien in the path stays one string.
-  $qExe, $qFolder, $qShortcut = ($exe, $folder, $shortcut) | ForEach-Object { $_ -replace "'", "''" }
-  $remove = "`$exe = '$qExe'; Start-Process -FilePath `$exe -ArgumentList '--quit' -Wait -ErrorAction SilentlyContinue; " +
-    "for (`$i = 0; `$i -lt 40 -and (Get-Process | Where-Object { `$_.Path -eq `$exe }); `$i++) { Start-Sleep -Milliseconds 250 }; " +
-    "Get-Process | Where-Object { `$_.Path -eq `$exe } | Stop-Process -Force; " +
-    "Remove-Item -LiteralPath '$qFolder' -Recurse -Force; Remove-Item -LiteralPath '$qShortcut' -Force -ErrorAction SilentlyContinue; " +
-    "Remove-Item -LiteralPath '$key' -Recurse -Force"
-  $null = New-Item -Path $key -Force
-  $values = @{
-    DisplayName = $AppName
-    DisplayVersion = ($release.tag_name -replace '^\D+', '')
-    Publisher = 'ITX'
-    DisplayIcon = $exe
-    InstallLocation = $folder
-    UninstallString = "powershell.exe -NoProfile -WindowStyle Hidden -Command `"$remove`""
-  }
-  foreach ($name in $values.Keys) { Set-ItemProperty -Path $key -Name $name -Value $values[$name] }
-  Set-ItemProperty -Path $key -Name NoModify -Value 1 -Type DWord
-  Set-ItemProperty -Path $key -Name NoRepair -Value 1 -Type DWord
+  Start-Process -FilePath $download -ArgumentList '--install' -Wait
+  Remove-Item -LiteralPath $download -ErrorAction SilentlyContinue
+  $exe = Join-Path $env:LOCALAPPDATA "Programs\$AppName Native\MusicOverlayer.exe"
+  if (-not (Test-Path -LiteralPath $exe)) { throw "The install didn't finish. Its log is in $env:APPDATA\$AppName Native\native.log." }
 
   # 3. The music-only equalizer needs VB-CABLE
   $restartNeeded = $false

@@ -140,7 +140,7 @@ Music Overlayer checks for a new version a little after it starts, then every fe
 
 To check right away, use tray → **Check for updates**.
 
-1.4.0 is the last Electron version, so it finds no newer one. To move on, install the [main version](README.md).
+1.4.0 is the last Electron version. From it, the update goes to the [main version](README.md) (2.0.0 and up), which takes the Electron version's place.
 
 The portable version can't replace itself. When a new version is out, the card shows **Get version …**, which opens the download page.
 

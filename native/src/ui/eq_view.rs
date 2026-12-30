@@ -1,7 +1,8 @@
-//! The equalizer (equalizer-view.tsx): on/off, what it changes (the music only, or everything on
-//! the device), what state its audio engine is in, ten band sliders over the curve they make,
+//! The equalizer (equalizer-view.tsx): on/off, what it changes (the music only, the apps picked, or
+//! everything on the device), what state its audio engine is in, ten band sliders over the curve they make,
 //! the preamp, and the presets, built-in and saved. Changes are applied a moment after the last
-//! one and saved a second later, like everything else.
+//! one and saved a second later, like everything else. The big view (`big_view`) draws the same
+//! parts, larger.
 
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use eframe::egui::{
     epaint::{RectShape, TessellationOptions, Tessellator},
     pos2,
     text::CCursorRange,
-    vec2,
+    Vec2, vec2,
 };
 
 use super::anim::{self, Tween};
@@ -35,10 +36,12 @@ const CHIPS_FADE_RIGHT: f32 = 28.0;
 /// The id of the preset being named while it's a new one.
 const NEW_PRESET: &str = "new";
 /// Index of the preamp among the sliders being dragged.
-const PREAMP: usize = 10;
+pub(super) const PREAMP: usize = 10;
+pub(super) const CHIP_H: f32 = 28.0;
+pub(super) const CHIP_GAP: f32 = 6.0;
 
 const EMERALD: Color32 = Color32::from_rgb(0x6e, 0xe7, 0xb7);
-const AMBER: Color32 = Color32::from_rgb(0xfc, 0xd3, 0x4d);
+pub(super) const AMBER: Color32 = Color32::from_rgb(0xfc, 0xd3, 0x4d);
 const AMBER_TEXT: Color32 = Color32::from_rgb(0xfe, 0xf3, 0xc7);
 
 /// A preset's name being typed, in place of its chip.
@@ -56,25 +59,76 @@ pub struct Editing {
 pub struct State {
     pub editing: Option<Editing>,
     /// The band (or PREAMP) being dragged.
-    drag: Option<usize>,
-    /// How far the preset chips are scrolled.
-    scroll: f32,
+    pub drag: Option<usize>,
+    /// How far its handle's middle is from where it was taken.
+    grab: f32,
+    /// How far the preset chips are scrolled (sideways in the card, up in the big view), and how
+    /// far they can be.
+    scroll: [f32; 2],
+    scroll_max: [f32; 2],
     /// The curve fades back while the equalizer is off or not heard.
     dim: Option<Tween>,
     switch: Option<Tween>,
     /// The chips have been scrolled to the preset in use since the view opened.
-    placed: bool,
+    placed: [bool; 2],
 }
 
 impl State {
     /// The view was left: next time it opens, the preset in use is scrolled into view.
     pub fn left(&mut self) {
-        self.placed = false;
+        self.placed = [false; 2];
+    }
+
+    /// Whether the big view's chips can still be scrolled this way (positive: down).
+    pub fn chips_can_scroll(&self, points: f32) -> bool {
+        if points > 0.0 { self.scroll[1] < self.scroll_max[1] - 0.5 } else { self.scroll[1] > 0.5 }
     }
 }
 
+/// Where the ten bands are drawn: the curve runs across all of `rect`, the first and last sliders
+/// `edge` points inside it, and a handle fits at either end of the scale.
+#[derive(Clone, Copy)]
+pub(super) struct Bands {
+    pub rect: Rect,
+    pub edge: f32,
+    /// A handle's radius.
+    pub thumb: f32,
+}
+
+impl Bands {
+    pub fn gap(&self) -> f32 {
+        (self.rect.width() - self.edge * 2.0) / 9.0
+    }
+
+    pub fn x(&self, band: usize) -> f32 {
+        self.rect.left() + self.edge + band as f32 * self.gap()
+    }
+
+    pub fn y(&self, db: f32) -> f32 {
+        let travel = self.rect.height() - self.thumb * 2.0;
+        self.rect.top() + self.thumb + (1.0 - (db.clamp(eq::MIN_DB, eq::MAX_DB) - eq::MIN_DB) / (eq::MAX_DB - eq::MIN_DB)) * travel
+    }
+}
+
+/// A slider for one band or the preamp.
+struct Slider {
+    /// The band, or PREAMP.
+    index: usize,
+    rect: Rect,
+    value: f32,
+    min: f32,
+    max: f32,
+    vertical: bool,
+    /// The handle's radius.
+    thumb: f32,
+    /// The wheel's turn, if it's for this one.
+    wheel: f32,
+    /// Says its value while it's hovered too, not only while it's dragged.
+    talks: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Tone {
+pub(super) enum Tone {
     Live,
     Muted,
     Warn,
@@ -82,7 +136,7 @@ enum Tone {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Action {
+pub(super) enum Action {
     InstallCable,
     InstallApo,
     OpenEditor,
@@ -90,20 +144,45 @@ enum Action {
     UseDevice,
 }
 
-struct Status {
+pub(super) struct Status {
     text: String,
-    tone: Tone,
+    pub tone: Tone,
     action: Option<(&'static str, bool, Action)>,
+}
+
+/// The status laid out: a dot, the text and maybe a button.
+pub(super) struct StatusLine {
+    pub rect: Rect,
+    text: Arc<Galley>,
+    text_left: f32,
+    action: Option<(Rect, Arc<Galley>)>,
+}
+
+impl StatusLine {
+    /// From `at`, this wide. `hug`: no wider than it needs to be, the button right after the text.
+    pub fn new(p: &Painter, status: &Status, at: Pos2, width: f32, hug: bool) -> StatusLine {
+        let action = status.action.map(|(label, refresh, _)| {
+            let galley = paint::line(p, label, Style::new(11.5, Weight::Bold, 16.0));
+            (galley.size().x + 20.0 + if refresh { 16.0 } else { 0.0 }, galley)
+        });
+        let dot_w = if status.tone == Tone::Busy { 14.0 } else { 6.0 };
+        let text_left = at.x + 4.0 + dot_w + 8.0;
+        let button = action.as_ref().map_or(0.0, |(w, _)| w + 8.0);
+        let text = paint::wrapped(p, &status.text, Style::new(11.5, Weight::Semibold, 15.0), at.x + width - button - text_left, 2, Align::LEFT);
+        let width = if hug { (text_left - at.x + text.size().x + button).min(width) } else { width };
+        let rect = Rect::from_min_size(at, vec2(width, text.size().y.max(28.0)));
+        let action = action.map(|(w, galley)| (Rect::from_min_size(pos2(rect.right() - w, rect.center().y - 12.0), vec2(w, 24.0)), galley));
+        StatusLine { rect, text, text_left, action }
+    }
 }
 
 /// Where the parts go, relative to the view's top-left.
 struct Layout {
     header: Rect,
     target: Rect,
-    status: Rect,
-    status_text: Arc<Galley>,
-    status_text_left: f32,
-    action: Option<(Rect, Arc<Galley>)>,
+    /// The apps picked, while those are equalized.
+    apps: Option<Rect>,
+    status: StatusLine,
     eq_box: Rect,
     preamp: Rect,
     chips: Rect,
@@ -137,17 +216,37 @@ fn faded_rect(p: &Painter, rect: Rect, radius: f32, fill: Color32, stroke: Optio
 
 fn fade_alpha(fade: &Fade, at: Pos2) -> f32 {
     let edge = |d: f32, len: f32| if len <= 0.0 { 1.0 } else { (d / len).clamp(0.0, 1.0) };
-    edge(at.x - fade.rect.left(), fade.left) * edge(fade.rect.right() - at.x, fade.right)
+    edge(at.x - fade.rect.left(), fade.left)
+        * edge(fade.rect.right() - at.x, fade.right)
+        * edge(at.y - fade.rect.top(), fade.top)
+        * edge(fade.rect.bottom() - at.y, fade.bottom)
+}
+
+/// Where each chip goes, from the top-left: one after the other, in rows of this width (all in one
+/// row without it).
+fn chip_places(widths: &[f32], row_width: Option<f32>) -> Vec<Pos2> {
+    let mut at = Pos2::ZERO;
+    widths
+        .iter()
+        .map(|w| {
+            if at.x > 0.0 && row_width.is_some_and(|row| at.x + w > row) {
+                at = pos2(0.0, at.y + CHIP_H + CHIP_GAP);
+            }
+            let place = at;
+            at.x += w + CHIP_GAP;
+            place
+        })
+        .collect()
 }
 
 impl App {
-    fn eq_status(&self) -> Status {
+    pub(super) fn eq_status(&self) -> Status {
         let eq = &self.settings.eq;
         let music = &self.music_status;
         let apo = &self.apo_status;
         let status = |text: &str, tone: Tone, action: Option<(&'static str, bool, Action)>| Status { text: text.to_owned(), tone, action };
         match eq.target {
-            EqTarget::Music => {
+            EqTarget::Music | EqTarget::Apps => {
                 if music.installing {
                     status("Setting up VB-CABLE. Allow it in the Windows prompts.", Tone::Busy, None)
                 } else if let Some(error) = &music.error {
@@ -156,7 +255,11 @@ impl App {
                     status("Restart Windows to finish setting up VB-CABLE.", Tone::Warn, None)
                 } else if !music.cable {
                     status(
-                        "One-time setup: installs VB-CABLE, a free virtual audio cable, so only your music is equalized.",
+                        if eq.target == EqTarget::Music {
+                            "One-time setup: installs VB-CABLE, a free virtual audio cable, so only your music is equalized."
+                        } else {
+                            "One-time setup: installs VB-CABLE, a free virtual audio cable, so only the apps you pick are equalized."
+                        },
                         Tone::Warn,
                         Some(("Set up", false, Action::InstallCable)),
                     )
@@ -168,8 +271,13 @@ impl App {
                     )
                 } else if !eq.enabled {
                     status("Equalizer is off", Tone::Muted, None)
+                } else if eq.target == EqTarget::Apps && eq.apps.is_empty() {
+                    status("No apps are picked yet", Tone::Muted, None)
                 } else if let Some(active) = &music.active {
-                    status(&format!("Equalizing {active} only"), Tone::Live, None)
+                    let only = if eq.target == EqTarget::Music { " only" } else { "" };
+                    status(&format!("Equalizing {active}{only}"), Tone::Live, None)
+                } else if eq.target == EqTarget::Apps {
+                    status("Ready. It equalizes the picked apps once they make a sound.", Tone::Muted, None)
                 } else {
                     status("Ready. It equalizes the player shown here while it plays.", Tone::Muted, None)
                 }
@@ -200,9 +308,9 @@ impl App {
     }
 
     /// The equalizer is actually heard (the curve is drawn bright).
-    fn eq_live(&self) -> bool {
+    pub(super) fn eq_live(&self) -> bool {
         match self.settings.eq.target {
-            EqTarget::Music => self.music_status.cable && self.music_status.error.is_none(),
+            EqTarget::Music | EqTarget::Apps => self.music_status.cable && self.music_status.error.is_none(),
             EqTarget::Device => self.apo_status.connected && self.apo_status.error.is_none(),
         }
     }
@@ -212,22 +320,14 @@ impl App {
         let row = |y: f32, h: f32| Rect::from_min_size(pos2(12.0, y), vec2(INNER, h));
         let header = row(12.0, 36.0);
         let target = row(header.bottom() + 8.0, 34.0);
-        let action = status.action.map(|(label, _, _)| paint::line(p, label, Style::new(11.5, Weight::Bold, 16.0)));
-        let action_w = action.as_ref().map(|g| g.size().x + 20.0 + if status.action.is_some_and(|a| a.1) { 16.0 } else { 0.0 });
-        let dot_w = if status.tone == Tone::Busy { 14.0 } else { 6.0 };
-        let text_left = 12.0 + 4.0 + dot_w + 8.0;
-        let text_right = 12.0 + INNER - action_w.map_or(0.0, |w| w + 8.0);
-        let text = paint::wrapped(p, &status.text, Style::new(11.5, Weight::Semibold, 15.0), text_right - text_left, 2, Align::LEFT);
-        let status_rect = row(target.bottom() + 6.0, text.size().y.max(28.0));
-        let action = action.zip(action_w).map(|(galley, w)| {
-            (Rect::from_min_size(pos2(12.0 + INNER - w, status_rect.center().y - 12.0), vec2(w, 24.0)), galley)
-        });
-        let eq_box = row(status_rect.bottom() + 8.0, BOX_HEIGHT);
+        let apps = (self.settings.eq.target == EqTarget::Apps).then(|| row(target.bottom() + 6.0, 30.0));
+        let status = StatusLine::new(p, &status, pos2(12.0, apps.unwrap_or(target).bottom() + 6.0), INNER, false);
+        let eq_box = row(status.rect.bottom() + 8.0, BOX_HEIGHT);
         let preamp = Rect::from_min_size(pos2(16.0, eq_box.bottom() + 10.0), vec2(INNER - 8.0, 20.0));
         // The chips run the card's full width (-mx-3 px-3), scrolling under its edges.
-        let chips = Rect::from_min_size(pos2(0.0, preamp.bottom() + 10.0), vec2(INNER + 24.0, 28.0));
+        let chips = Rect::from_min_size(pos2(0.0, preamp.bottom() + 10.0), vec2(INNER + 24.0, CHIP_H));
         let height = chips.bottom() + 12.0;
-        Layout { header, target, status: status_rect, status_text: text, status_text_left: text_left, action, eq_box, preamp, chips, height }
+        Layout { header, target, apps, status, eq_box, preamp, chips, height }
     }
 
     pub(super) fn eq_height(&self, p: &Painter) -> f32 {
@@ -235,7 +335,7 @@ impl App {
     }
 
     /// A change to the equalizer settings: shown at once, applied in a moment, saved later.
-    fn edit_eq(&mut self, change: impl FnOnce(&mut EqSettings)) {
+    pub(super) fn edit_eq(&mut self, change: impl FnOnce(&mut EqSettings)) {
         let before = self.settings.eq.clone();
         change(&mut self.settings.eq);
         if self.settings.eq != before {
@@ -244,14 +344,11 @@ impl App {
     }
 
     pub(super) fn draw_eq_view(&mut self, ui: &Ui, p: &Painter, origin: Pos2, interactive: bool) {
-        let now = self.now;
-        let palette = self.palette;
         let layout = self.eq_layout(p);
         let at = |r: Rect| r.translate(origin.to_vec2());
         let status = self.eq_status();
-        let enabled = self.settings.eq.enabled;
 
-        // Header: back, title, reset, the switch.
+        // Header: back, title, reset, the big view, the switch.
         let header = at(layout.header);
         let back = Rect::from_center_size(pos2(header.left() + 16.0, header.center().y), vec2(32.0, 32.0));
         let button = self.button(ui, "eq-back", back, true, interactive);
@@ -266,76 +363,58 @@ impl App {
 
         let switch = Rect::from_min_size(pos2(header.right() - 38.0, header.center().y - 11.0), vec2(38.0, 22.0));
         self.draw_switch(ui, p, switch, interactive);
-        let flat = self.settings.eq.gains.iter().all(|g| *g == 0.0) && self.settings.eq.preamp == 0.0;
-        if !flat {
+        let expand = Rect::from_center_size(pos2(switch.left() - 8.0 - 14.0, header.center().y), vec2(28.0, 28.0));
+        let button = self.button(ui, "eq-expand", expand, true, interactive);
+        p.circle_filled(expand.center(), 14.0, white(if button.hovered { 0.18 } else { 0.10 }));
+        paint::icon(p, Icon::Maximize, expand.center(), 13.0, white(0.9), 2.6);
+        if button.clicked {
+            self.view = View::Big;
+        }
+        if !self.eq_is_flat() {
             // Not in the Electron view: one click back to flat bands and no preamp.
-            let reset = Rect::from_center_size(pos2(switch.left() - 8.0 - 14.0, header.center().y), vec2(28.0, 28.0));
+            let reset = expand.translate(vec2(-36.0, 0.0));
             let button = self.button(ui, "eq-reset", reset, true, interactive);
             p.circle_filled(reset.center(), 14.0, white(if button.hovered { 0.18 } else { 0.10 }));
             paint::icon(p, Icon::RotateCcw, reset.center(), 14.0, white(0.9), 2.6);
             if button.clicked {
-                self.edit_eq(|eq| {
-                    eq.gains = [0.0; 10];
-                    eq.preamp = 0.0;
-                    eq.preset_id = "flat".into();
-                });
+                self.flatten_eq();
             }
         }
 
         self.draw_target(ui, p, at(layout.target), interactive);
-        self.draw_status(ui, p, &layout, origin, &status, interactive);
+        if let Some(apps) = layout.apps {
+            self.draw_picked(ui, p, at(apps), interactive);
+        }
+        self.draw_status(ui, p, &layout.status, origin.to_vec2(), &status, interactive);
 
         // The bands over their curve.
         let eq_box = at(layout.eq_box);
-        p.rect_filled(eq_box, 18.0, black(0.25));
-        p.rect_stroke(eq_box, 18.0, Stroke::new(1.0, white(0.06)), StrokeKind::Inside);
+        self.draw_panel(p, eq_box, 18.0);
         let area = Rect::from_min_size(pos2(eq_box.left() + BOX_PADDING_X, eq_box.top() + 12.0), vec2(INNER - BOX_PADDING_X * 2.0, SLIDER_AREA_HEIGHT));
-        let dimmed = !enabled || !self.eq_live();
-        let dim = self.eq_view.dim.get_or_insert_with(|| Tween::new(if dimmed { 0.35 } else { 1.0 }));
-        dim.set(if dimmed { 0.35 } else { 1.0 }, now, 0.3, 0.0, anim::ease_out);
-        let dim = *dim;
-        self.tween_moving(&[dim]);
-        let gains = if enabled { self.settings.eq.gains } else { [0.0; 10] };
-        draw_curve(p, Rect::from_min_size(pos2(eq_box.left(), area.top()), vec2(INNER, SLIDER_AREA_HEIGHT)), &gains, palette.tint, dim.value(now));
+        let bands = Bands { rect: Rect::from_min_size(pos2(eq_box.left(), area.top()), vec2(INNER, SLIDER_AREA_HEIGHT)), edge: BOX_PADDING_X + SLIDER_WIDTH / 2.0, thumb: THUMB_RADIUS };
+        self.draw_eq_curve(p, &bands);
 
-        let gap = (area.width() - SLIDER_WIDTH) / 9.0;
+        // In the card, the wheel always turns the slider under it.
+        let wheel = super::wheel(ui);
         let mut bubble = None;
         for (index, freq) in eq::BANDS.iter().enumerate() {
-            let x = area.left() + SLIDER_WIDTH / 2.0 + index as f32 * gap;
+            let x = bands.x(index);
             let rect = Rect::from_center_size(pos2(x, area.center().y), vec2(SLIDER_WIDTH, area.height()));
-            let value = self.settings.eq.gains[index];
-            if let Some(changed) = self.range_slider(ui, p, rect, index, value, eq::MIN_DB, eq::MAX_DB, true, enabled, interactive, &mut bubble) {
-                self.edit_eq(|eq| {
-                    eq.gains[index] = changed;
-                    eq.preset_id = "custom".into();
-                });
-            }
+            self.band_slider(ui, p, &bands, index, rect, wheel, false, interactive, &mut bubble);
             let label = paint::line(p, &eq::format_band(*freq), Style::new(10.0, Weight::Bold, 15.0));
             paint::text(p, &label, pos2(x - label.size().x / 2.0, area.bottom() + 4.0), white(0.45), Fx::default());
         }
 
-        // Preamp.
-        let preamp = at(layout.preamp);
-        let label = paint::line(p, "Preamp", Style::new(12.0, Weight::Bold, 18.0));
-        paint::text(p, &label, pos2(preamp.left(), preamp.center().y - label.size().y / 2.0), white(0.7), Fx::default());
-        let value_text = paint::line(p, &format_db(self.settings.eq.preamp), Style::new(11.5, Weight::Bold, 16.0));
-        paint::text(p, &value_text, pos2(preamp.right() - value_text.size().x, preamp.center().y - value_text.size().y / 2.0), white(0.7), Fx::default());
-        let slider = Rect::from_min_max(pos2(preamp.left() + label.size().x + 10.0, preamp.top()), pos2(preamp.right() - 52.0 - 10.0, preamp.bottom()));
-        let value = self.settings.eq.preamp;
-        if let Some(changed) = self.range_slider(ui, p, slider, PREAMP, value, eq::PREAMP_MIN_DB, eq::PREAMP_MAX_DB, false, enabled, interactive, &mut bubble) {
-            self.edit_eq(|eq| eq.preamp = changed);
-        }
+        self.draw_preamp(ui, p, at(layout.preamp), THUMB_RADIUS, wheel, interactive, &mut bubble);
+        let chips = at(layout.chips);
+        let over = self.cursor.is_some_and(|c| chips.contains(c));
+        self.draw_chips(ui, p, chips, false, over, interactive);
+        draw_bubble(p, bubble);
+        self.wake_for_setup(&status, interactive);
+    }
 
-        self.draw_chips(ui, p, at(layout.chips), interactive);
-
-        // The value being dragged, over everything else.
-        if let Some((anchor, text)) = bubble {
-            let galley = paint::line(p, &text, Style::new(10.5, Weight::Bold, 14.0));
-            let rect = Rect::from_min_size(pos2(anchor.x - galley.size().x / 2.0 - 6.0, anchor.y - galley.size().y - 4.0), galley.size() + vec2(12.0, 4.0));
-            p.rect_filled(rect, 6.0, black(0.8));
-            paint::text(p, &galley, rect.min + vec2(6.0, 2.0), white(1.0), Fx::default());
-        }
-
+    /// While something is being set up: the spinner turns, and the demo's pretend setup ends by itself.
+    pub(super) fn wake_for_setup(&mut self, status: &Status, interactive: bool) {
         if status.tone == Tone::Busy && interactive {
             self.wake_in(1.0 / 30.0);
         }
@@ -346,8 +425,101 @@ impl App {
         }
     }
 
+    pub(super) fn eq_is_flat(&self) -> bool {
+        self.settings.eq.gains.iter().all(|g| *g == 0.0) && self.settings.eq.preamp == 0.0
+    }
+
+    pub(super) fn flatten_eq(&mut self) {
+        self.edit_eq(|eq| {
+            eq.gains = [0.0; 10];
+            eq.preamp = 0.0;
+            eq.preset_id = "flat".into();
+        });
+    }
+
+    /// The curve behind the sliders, faded back while the equalizer is off or not heard.
+    pub(super) fn draw_eq_curve(&mut self, p: &Painter, bands: &Bands) {
+        let now = self.now;
+        let enabled = self.settings.eq.enabled;
+        let to = if enabled && self.eq_live() { 1.0 } else { 0.35 };
+        let dim = self.eq_view.dim.get_or_insert_with(|| Tween::new(to));
+        dim.set(to, now, 0.3, 0.0, anim::ease_out);
+        let dim = *dim;
+        self.tween_moving(&[dim]);
+        let gains = if enabled { self.settings.eq.gains } else { [0.0; 10] };
+        draw_curve(p, bands, &gains, self.palette.tint, dim.value(now));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn band_slider(
+        &mut self,
+        ui: &Ui,
+        p: &Painter,
+        bands: &Bands,
+        index: usize,
+        rect: Rect,
+        wheel: f32,
+        talks: bool,
+        interactive: bool,
+        bubble: &mut Option<(Pos2, String)>,
+    ) {
+        let value = self.settings.eq.gains[index];
+        let slider = Slider { index, rect, value, min: eq::MIN_DB, max: eq::MAX_DB, vertical: true, thumb: bands.thumb, wheel, talks };
+        if let Some(changed) = self.range_slider(ui, p, &slider, interactive, bubble) {
+            self.edit_eq(|eq| {
+                eq.gains[index] = changed;
+                eq.preset_id = "custom".into();
+            });
+        }
+    }
+
+    /// "Preamp", its slider and its value, in one row.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_preamp(&mut self, ui: &Ui, p: &Painter, row: Rect, thumb: f32, wheel: f32, interactive: bool, bubble: &mut Option<(Pos2, String)>) {
+        let value = self.settings.eq.preamp;
+        let label = paint::line(p, "Preamp", Style::new(12.0, Weight::Bold, 18.0));
+        paint::text(p, &label, pos2(row.left(), row.center().y - label.size().y / 2.0), white(0.7), Fx::default());
+        let value_text = paint::line(p, &format_db(value), Style::new(11.5, Weight::Bold, 16.0));
+        paint::text(p, &value_text, pos2(row.right() - value_text.size().x, row.center().y - value_text.size().y / 2.0), white(0.7), Fx::default());
+        let rect = Rect::from_min_max(pos2(row.left() + label.size().x + 10.0, row.top()), pos2(row.right() - 52.0 - 10.0, row.bottom()));
+        let slider = Slider { index: PREAMP, rect, value, min: eq::PREAMP_MIN_DB, max: eq::PREAMP_MAX_DB, vertical: false, thumb, wheel, talks: false };
+        if let Some(changed) = self.range_slider(ui, p, &slider, interactive, bubble) {
+            self.edit_eq(|eq| eq.preamp = changed);
+        }
+    }
+
+    /// The card's line of the apps picked; it opens the big view, where they're chosen.
+    fn draw_picked(&mut self, ui: &Ui, p: &Painter, rect: Rect, interactive: bool) {
+        self.look_at_apps();
+        let picked = self.settings.eq.apps.clone();
+        let button = self.button(ui, "eq-picked", rect, true, interactive);
+        p.rect_filled(rect, 15.0, white(if button.hovered { 0.14 } else { 0.08 }));
+        let style = Style::new(12.0, Weight::Bold, 16.0);
+        let y = rect.center().y;
+        if picked.is_empty() {
+            let text = paint::line(p, "Pick apps", style);
+            let left = rect.center().x - (text.size().x + 19.0) / 2.0;
+            paint::icon(p, Icon::Plus, pos2(left + 7.0, y), 14.0, white(0.85), 2.8);
+            paint::text(p, &text, pos2(left + 19.0, y - text.size().y / 2.0), white(0.9), Fx::default());
+        } else {
+            let mut x = rect.left() + 8.0;
+            for id in picked.iter().take(4) {
+                let icon = Rect::from_min_size(pos2(x, y - 9.0), vec2(18.0, 18.0));
+                self.draw_app_icon(p, icon, id, 1.0);
+                x += 21.0;
+            }
+            let names: Vec<String> = picked.iter().map(|id| self.app_name(id)).collect();
+            let text = paint::truncated(p, &names.join(", "), style, rect.right() - 28.0 - (x + 4.0), Align::LEFT);
+            paint::text(p, &text, pos2(x + 4.0, y - text.size().y / 2.0), white(0.9), Fx::default());
+            paint::icon(p, Icon::ChevronRight, pos2(rect.right() - 15.0, y), 14.0, white(0.6), 2.6);
+        }
+        if button.clicked {
+            self.view = View::Big;
+        }
+    }
+
     /// switch.tsx: the tint when on, the knob sliding over in 0.2 s.
-    fn draw_switch(&mut self, ui: &Ui, p: &Painter, rect: Rect, interactive: bool) {
+    pub(super) fn draw_switch(&mut self, ui: &Ui, p: &Painter, rect: Rect, interactive: bool) {
         let now = self.now;
         let on = self.settings.eq.enabled;
         let tween = self.eq_view.switch.get_or_insert_with(|| Tween::new(if on { 1.0 } else { 0.0 }));
@@ -366,13 +538,13 @@ impl App {
         }
     }
 
-    /// "Music only" / "Everything".
-    fn draw_target(&mut self, ui: &Ui, p: &Painter, rect: Rect, interactive: bool) {
+    /// "Music only" / "Apps" / "Everything".
+    pub(super) fn draw_target(&mut self, ui: &Ui, p: &Painter, rect: Rect, interactive: bool) {
         let palette = self.palette;
-        p.rect_filled(rect, 17.0, black(0.25));
-        p.rect_stroke(rect, 17.0, Stroke::new(1.0, white(0.06)), StrokeKind::Inside);
-        let w = (rect.width() - 6.0 - 4.0) / 2.0;
-        for (i, (target, label)) in [(EqTarget::Music, "Music only"), (EqTarget::Device, "Everything")].into_iter().enumerate() {
+        self.draw_panel(p, rect, 17.0);
+        let w = (rect.width() - 6.0 - 8.0) / 3.0;
+        let targets = [(EqTarget::Music, "Music only"), (EqTarget::Apps, "Apps"), (EqTarget::Device, "Everything")];
+        for (i, (target, label)) in targets.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(rect.left() + 3.0 + i as f32 * (w + 4.0), rect.top() + 3.0), vec2(w, 28.0));
             let selected = self.settings.eq.target == target;
             self.no_drag.push(r);
@@ -399,10 +571,10 @@ impl App {
         }
     }
 
-    fn draw_status(&mut self, ui: &Ui, p: &Painter, layout: &Layout, origin: Pos2, status: &Status, interactive: bool) {
-        let row = layout.status.translate(origin.to_vec2());
+    pub(super) fn draw_status(&mut self, ui: &Ui, p: &Painter, line: &StatusLine, origin: Vec2, status: &Status, interactive: bool) {
+        let row = line.rect.translate(origin);
         let cy = row.center().y;
-        let dot = pos2(origin.x + 12.0 + 4.0, cy);
+        let dot = pos2(row.left() + 4.0, cy);
         match status.tone {
             Tone::Busy => {
                 let angle = (self.now % 1.0) as f32 * std::f32::consts::TAU;
@@ -419,12 +591,12 @@ impl App {
                 p.circle_filled(dot + vec2(3.0, 0.0), 3.0, white(0.35));
             }
         }
-        let color = if status.tone == Tone::Warn { paint::with_alpha(AMBER_TEXT, 0.9) } else { white(0.65) };
-        let text = &layout.status_text;
-        paint::text(p, text, pos2(origin.x + layout.status_text_left, cy - text.size().y / 2.0), color, Fx::default());
+        let color = if status.tone == Tone::Warn { paint::with_alpha(paint::readable(AMBER_TEXT), 0.9) } else { white(0.65) };
+        let text = &line.text;
+        paint::text(p, text, pos2(origin.x + line.text_left, cy - text.size().y / 2.0), color, Fx::default());
 
-        let Some(((rect, galley), (_, refresh, action))) = layout.action.as_ref().zip(status.action) else { return };
-        let rect = rect.translate(origin.to_vec2());
+        let Some(((rect, galley), (_, refresh, action))) = line.action.as_ref().zip(status.action) else { return };
+        let rect = rect.translate(origin);
         let button = self.button(ui, "eq-status-action", rect, true, interactive);
         p.rect_filled(rect, 12.0, white(if button.hovered { 0.20 } else { 0.12 }));
         let mut x = rect.left() + 10.0;
@@ -446,28 +618,18 @@ impl App {
 
     /// range-slider.tsx: a thin track with a fill from 0 and a round thumb; drag, wheel, or
     /// double-click for 0. Returns the new value when it changed.
-    #[allow(clippy::too_many_arguments)]
-    fn range_slider(
-        &mut self,
-        ui: &Ui,
-        p: &Painter,
-        rect: Rect,
-        index: usize,
-        value: f32,
-        min: f32,
-        max: f32,
-        vertical: bool,
-        enabled: bool,
-        interactive: bool,
-        bubble: &mut Option<(Pos2, String)>,
-    ) -> Option<f32> {
+    fn range_slider(&mut self, ui: &Ui, p: &Painter, slider: &Slider, interactive: bool, bubble: &mut Option<(Pos2, String)>) -> Option<f32> {
+        let &Slider { index, rect, value, min, max, vertical, thumb: radius, wheel, talks } = slider;
+        let enabled = self.settings.eq.enabled;
         let palette = self.palette;
         let span = max - min;
         let ratio_of = |v: f32| (v.clamp(min, max) - min) / span;
+        // Half the track's thickness: 1.5 in the card.
+        let half = radius * 1.5 / THUMB_RADIUS;
         let track = if vertical {
-            Rect::from_min_max(pos2(rect.center().x - 1.5, rect.top() + THUMB_RADIUS), pos2(rect.center().x + 1.5, rect.bottom() - THUMB_RADIUS))
+            Rect::from_min_max(pos2(rect.center().x - half, rect.top() + radius), pos2(rect.center().x + half, rect.bottom() - radius))
         } else {
-            Rect::from_min_max(pos2(rect.left() + THUMB_RADIUS, rect.center().y - 1.5), pos2(rect.right() - THUMB_RADIUS, rect.center().y + 1.5))
+            Rect::from_min_max(pos2(rect.left() + radius, rect.center().y - half), pos2(rect.right() - radius, rect.center().y + half))
         };
         let point = |ratio: f32| if vertical { pos2(track.center().x, track.bottom() - track.height() * ratio) } else { pos2(track.left() + track.width() * ratio, track.center().y) };
 
@@ -479,8 +641,15 @@ impl App {
             hovered = response.hovered() && self.hovered;
             let down = response.is_pointer_button_down_on();
             if enabled && down {
-                self.eq_view.drag = Some(index);
                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    if self.eq_view.drag != Some(index) {
+                        self.eq_view.drag = Some(index);
+                        // Taken by its handle, it doesn't jump to the pointer.
+                        let off = point(ratio_of(value)) - pos;
+                        let off = if vertical { off.y } else { off.x };
+                        self.eq_view.grab = if off.abs() <= radius + 2.0 { off } else { 0.0 };
+                    }
+                    let pos = pos + Vec2::splat(self.eq_view.grab);
                     let r = if vertical { 1.0 - (pos.y - track.top()) / track.height() } else { (pos.x - track.left()) / track.width() };
                     let raw = min + r.clamp(0.0, 1.0) * span;
                     changed = Some((raw / STEP).round() * STEP);
@@ -491,38 +660,44 @@ impl App {
             if enabled && response.double_clicked() {
                 changed = Some(0.0);
             }
-            if enabled && hovered && !down {
-                let wheel = super::wheel(ui);
-                if wheel != 0.0 {
-                    changed = Some(value + if wheel > 0.0 { STEP } else { -STEP });
-                }
+            if enabled && hovered && !down && wheel != 0.0 {
+                changed = Some(value + if wheel > 0.0 { STEP } else { -STEP });
             }
         }
         let changed = changed.map(|v| v.clamp(min, max)).filter(|v| (v - value).abs() > 1e-4);
         let shown = changed.unwrap_or(value);
         let dragging = self.eq_view.drag == Some(index);
 
-        p.rect_filled(track, 1.5, white(0.12));
+        p.rect_filled(track, half, white(0.12));
         let (a, b) = (point(ratio_of(0.0)), point(ratio_of(shown)));
-        let fill = Rect::from_two_pos(a, b).expand2(if vertical { vec2(1.5, 0.0) } else { vec2(0.0, 1.5) });
-        p.rect_filled(fill, 1.5, if enabled { palette.tint } else { white(0.25) });
+        let fill = Rect::from_two_pos(a, b).expand2(if vertical { vec2(half, 0.0) } else { vec2(0.0, half) });
+        p.rect_filled(fill, half, if enabled { palette.tint } else { white(0.25) });
         let grow = self.spring(&format!("eq-thumb-{index}"), if enabled && (dragging || hovered) { 1.1 } else { 1.0 }, anim::PRESS);
         let thumb = point(ratio_of(shown));
-        p.circle_filled(thumb + vec2(0.0, 1.0), 7.5 * grow, black(0.3));
-        p.circle_filled(thumb, 7.0 * grow, white(if enabled { 1.0 } else { 0.45 }));
-        if dragging {
-            *bubble = Some((thumb - vec2(0.0, 8.0), format_db(shown)));
+        p.circle_filled(thumb + vec2(0.0, 1.0), (radius + 0.5) * grow, black(0.3));
+        p.circle_filled(thumb, radius * grow, white(if enabled { 1.0 } else { 0.45 }));
+        if dragging || (talks && enabled && hovered && self.eq_view.drag.is_none()) {
+            *bubble = Some((thumb - vec2(0.0, radius + 1.0), format_db(shown)));
         }
         changed
     }
 
     /// The presets: Custom and Save while the bands match none, then the built-in ones and
-    /// the saved ones (click to use, double-click a saved one to rename, x to delete).
-    fn draw_chips(&mut self, ui: &Ui, p: &Painter, row: Rect, interactive: bool) {
+    /// the saved ones (click to use, double-click a saved one to rename, x to delete). In one row,
+    /// or `wrapped` into several (the big view, which has a Save button of its own). `wheel`: they
+    /// take the mouse wheel.
+    pub(super) fn draw_chips(&mut self, ui: &Ui, p: &Painter, row: Rect, wrapped: bool, wheel: bool, interactive: bool) {
         let palette = self.palette;
         let active = eq::matching_preset(&self.settings.eq);
         let style = Style::new(12.0, Weight::Bold, 16.0);
-        let fade = Fade { rect: row, top: 0.0, bottom: 0.0, left: CHIPS_FADE_LEFT, right: CHIPS_FADE_RIGHT };
+        let way = wrapped as usize;
+        let fade = if wrapped {
+            // Only towards what's scrolled out of sight.
+            let (above, below) = (self.eq_view.scroll[way], self.eq_view.scroll_max[way] - self.eq_view.scroll[way]);
+            Fade { rect: row, top: above.clamp(0.0, 10.0), bottom: below.clamp(0.0, 10.0), left: 0.0, right: 0.0 }
+        } else {
+            Fade { rect: row, top: 0.0, bottom: 0.0, left: CHIPS_FADE_LEFT, right: CHIPS_FADE_RIGHT }
+        };
         let clip = p.with_clip_rect(row.intersect(p.clip_rect()));
         let editing_id = self.eq_view.editing.as_ref().map(|e| e.id.clone());
 
@@ -533,7 +708,7 @@ impl App {
             Preset { id: String, name: String, removable: bool },
         }
         let mut chips = Vec::new();
-        if active == "custom" {
+        if active == "custom" && !wrapped {
             chips.push(Chip::Custom);
             if editing_id.as_deref() == Some(NEW_PRESET) {
                 chips.push(Chip::Field);
@@ -552,6 +727,9 @@ impl App {
                 chips.push(Chip::Preset { id: preset.id.clone(), name: preset.name.clone(), removable: true });
             }
         }
+        if wrapped && editing_id.as_deref() == Some(NEW_PRESET) {
+            chips.push(Chip::Field);
+        }
 
         let ch = paint::line(p, "0", style).size().x;
         let field_w = self.eq_view.editing.as_ref().map_or(0.0, |e| (e.text.chars().count() + 1).clamp(6, 22) as f32 * ch + 24.0);
@@ -566,45 +744,48 @@ impl App {
                 }
             })
             .collect();
-        let content = widths.iter().sum::<f32>() + 6.0 * (widths.len().saturating_sub(1)) as f32;
-        let max_scroll = (12.0 + content + 12.0 - row.width()).max(0.0);
+        // The one row has some room at its ends, which fade out.
+        let pad = if wrapped { 0.0 } else { 12.0 };
+        let places = chip_places(&widths, wrapped.then_some(row.width()));
+        let end = places.iter().zip(&widths).fold(Vec2::ZERO, |end, (at, w)| end.max(at.to_vec2() + vec2(*w, CHIP_H)));
+        let max_scroll = if wrapped { end.y - row.height() } else { pad + end.x + pad - row.width() }.max(0.0);
 
-        // Scrolling: the wheel turns into sideways movement over the row.
-        let over = self.cursor.is_some_and(|c| row.contains(c));
-        if interactive && over && self.eq_view.drag.is_none() {
+        // Scrolling: in the one row, the wheel turns into sideways movement.
+        if interactive && wheel && self.eq_view.drag.is_none() {
             let delta = ui.input(|i| i.smooth_scroll_delta);
             let step = -(delta.y + delta.x);
             if step != 0.0 {
-                self.eq_view.scroll += step;
+                self.eq_view.scroll[way] += step;
                 self.moving = true;
             }
         }
         // A name being typed stays in view, and so does the preset in use when the view opens.
-        let mut x = 12.0;
-        for (chip, w) in chips.iter().zip(&widths) {
-            let in_use = matches!(chip, Chip::Preset { id, .. } if *id == active);
-            if in_use && !self.eq_view.placed {
-                let (left, right) = (x - 12.0, x + w + 12.0 + CHIPS_FADE_RIGHT - row.width());
-                self.eq_view.scroll = self.eq_view.scroll.min(left).max(right);
+        let mut scroll = self.eq_view.scroll[way];
+        for ((chip, w), at) in chips.iter().zip(&widths).zip(&places) {
+            let in_use = matches!(chip, Chip::Preset { id, .. } if *id == active) && !self.eq_view.placed[way];
+            let naming = matches!(chip, Chip::Field) && self.eq_view.editing.as_ref().is_some_and(|e| !e.focused);
+            if in_use || naming {
+                let (first, last) = if wrapped {
+                    (at.y, at.y + CHIP_H - row.height())
+                } else {
+                    (at.x, at.x + w + pad * 2.0 + if in_use { CHIPS_FADE_RIGHT } else { 0.0 } - row.width())
+                };
+                scroll = scroll.min(first).max(last);
             }
-            if matches!(chip, Chip::Field) && self.eq_view.editing.as_ref().is_some_and(|e| !e.focused) {
-                let (left, right) = (x - 12.0, x + w + 12.0 - row.width());
-                self.eq_view.scroll = self.eq_view.scroll.min(left).max(right);
-            }
-            x += w + 6.0;
         }
-        self.eq_view.placed = true;
-        self.eq_view.scroll = self.eq_view.scroll.clamp(0.0, max_scroll);
+        self.eq_view.placed[way] = true;
+        let scroll = scroll.clamp(0.0, max_scroll);
+        self.eq_view.scroll[way] = scroll;
+        self.eq_view.scroll_max[way] = max_scroll;
 
-        let mut x = row.left() + 12.0 - self.eq_view.scroll;
+        let start = row.min + if wrapped { vec2(0.0, -scroll) } else { vec2(pad - scroll, 0.0) };
         let mut apply = None;
         let mut rename = None;
         let mut delete = None;
         let mut save = false;
-        for (chip, w) in chips.iter().zip(&widths) {
-            let rect = Rect::from_min_size(pos2(x, row.top()), vec2(*w, 28.0));
-            x += w + 6.0;
-            if rect.right() < row.left() || rect.left() > row.right() {
+        for ((chip, w), at) in chips.iter().zip(&widths).zip(&places) {
+            let rect = Rect::from_min_size(start + at.to_vec2(), vec2(*w, CHIP_H));
+            if !rect.intersects(row) {
                 if matches!(chip, Chip::Field) {
                     self.draw_name_field(ui, &clip, rect, row, &fade, interactive);
                 }
@@ -676,8 +857,7 @@ impl App {
         }
 
         if save {
-            let name = eq::default_preset_name(&self.settings.eq.user_presets);
-            self.start_editing(NEW_PRESET.to_owned(), name);
+            self.name_new_preset();
         }
         if let Some((id, name)) = rename {
             self.start_editing(id, name);
@@ -702,7 +882,13 @@ impl App {
         }
     }
 
-    fn start_editing(&mut self, id: String, text: String) {
+    /// These bands as a preset of the user's own, once it has a name.
+    pub(super) fn name_new_preset(&mut self) {
+        let name = eq::default_preset_name(&self.settings.eq.user_presets);
+        self.start_editing(NEW_PRESET.to_owned(), name);
+    }
+
+    pub(super) fn start_editing(&mut self, id: String, text: String) {
         self.finish_editing(true);
         self.eq_view.editing = Some(Editing { id, text, focused: false, had_window_focus: false });
         if let Some(window) = self.window {
@@ -793,15 +979,22 @@ impl App {
     }
 }
 
+/// A slider's value, over everything else.
+pub(super) fn draw_bubble(p: &Painter, bubble: Option<(Pos2, String)>) {
+    let Some((anchor, text)) = bubble else { return };
+    let galley = paint::line(p, &text, Style::new(10.5, Weight::Bold, 14.0));
+    let rect = Rect::from_min_size(pos2(anchor.x - galley.size().x / 2.0 - 6.0, anchor.y - galley.size().y - 4.0), galley.size() + vec2(12.0, 4.0));
+    p.rect_filled(rect, 6.0, black(0.8));
+    paint::text(p, &galley, rect.min + vec2(6.0, 2.0), white(1.0), Fx::default());
+}
+
 /// response-curve.tsx: a smooth line through the sliders' handles on their dB scale (a
 /// monotone cubic, flat past the first and last band), over a tinted fill to the 0 dB line.
-fn draw_curve(p: &Painter, rect: Rect, gains: &[f32; 10], tint: Color32, alpha: f32) {
-    let edge = BOX_PADDING_X + SLIDER_WIDTH / 2.0;
-    let travel = rect.height() - THUMB_RADIUS * 2.0;
-    let to_y = |db: f32| rect.top() + THUMB_RADIUS + (1.0 - (db.clamp(eq::MIN_DB, eq::MAX_DB) - eq::MIN_DB) / (eq::MAX_DB - eq::MIN_DB)) * travel;
-    let gap = (rect.width() - edge * 2.0) / 9.0;
-    let xs: Vec<f32> = (0..10).map(|i| rect.left() + edge + i as f32 * gap).collect();
-    let ys: Vec<f32> = gains.iter().map(|g| to_y(*g)).collect();
+fn draw_curve(p: &Painter, bands: &Bands, gains: &[f32; 10], tint: Color32, alpha: f32) {
+    let rect = bands.rect;
+    let gap = bands.gap();
+    let xs: Vec<f32> = (0..10).map(|i| bands.x(i)).collect();
+    let ys: Vec<f32> = gains.iter().map(|g| bands.y(*g)).collect();
     let slopes = eq::monotone_slopes(&ys, gap);
 
     // The curve as points: flat in, a cubic between each pair of handles, flat out.
@@ -821,7 +1014,7 @@ fn draw_curve(p: &Painter, rect: Rect, gains: &[f32; 10], tint: Color32, alpha: 
     points.push(pos2(xs[9], ys[9]));
     points.push(pos2(rect.right(), ys[9]));
 
-    let zero = to_y(0.0);
+    let zero = bands.y(0.0);
     // The dashed 0 dB line.
     let dash = Stroke::new(1.0, white(0.14 * alpha));
     let mut x = rect.left();
@@ -856,7 +1049,7 @@ fn draw_curve(p: &Painter, rect: Rect, gains: &[f32; 10], tint: Color32, alpha: 
         }
         p.add(Shape::mesh(mesh));
     }
-    p.add(Shape::line(points, Stroke::new(2.0, paint::with_alpha(tint, 0.9 * alpha))));
+    p.add(Shape::line(points, Stroke::new(2.0 * bands.thumb / THUMB_RADIUS, paint::with_alpha(tint, 0.9 * alpha))));
 }
 
 #[cfg(test)]
@@ -869,5 +1062,21 @@ mod tests {
         assert_eq!(format_db(0.04), "0 dB");
         assert_eq!(format_db(3.5), "+3.5 dB");
         assert_eq!(format_db(-2.0), "\u{2212}2.0 dB");
+    }
+
+    #[test]
+    fn chips_go_on_in_the_next_row() {
+        let widths = [60.0, 60.0, 60.0, 300.0, 10.0];
+        assert_eq!(chip_places(&widths, None).last(), Some(&pos2(504.0, 0.0)));
+        // Two fit in a row; one wider than a row still gets a row of its own.
+        let wrapped = chip_places(&widths, Some(150.0));
+        assert_eq!(wrapped, [pos2(0.0, 0.0), pos2(66.0, 0.0), pos2(0.0, 34.0), pos2(0.0, 68.0), pos2(0.0, 102.0)]);
+    }
+
+    #[test]
+    fn bands_run_from_edge_to_edge() {
+        let bands = Bands { rect: Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 100.0)), edge: 10.0, thumb: 5.0 };
+        assert_eq!((bands.x(0), bands.x(9)), (20.0, 200.0));
+        assert_eq!((bands.y(eq::MAX_DB), bands.y(0.0), bands.y(-99.0)), (25.0, 70.0, 115.0));
     }
 }

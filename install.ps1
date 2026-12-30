@@ -5,7 +5,7 @@
 
     irm https://raw.githubusercontent.com/itxxxx/Music-Overlayer/main/install.ps1 | iex
 
-  It downloads the latest Music Overlayer release from GitHub, installs it for the current user,
+  It downloads the latest Music Overlayer release from GitHub (one .exe), installs it for the current user,
   offers to set up the music-only equalizer (VB-CABLE, a free virtual audio cable), and starts
   the app. Running it again updates Music Overlayer to the latest release.
 #>
@@ -20,19 +20,6 @@
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
   function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
-
-  function Find-App {
-    $default = Join-Path $env:LOCALAPPDATA "Programs\$AppName\$AppName.exe"
-    if (Test-Path -LiteralPath $default) { return $default }
-    $keys = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    foreach ($entry in (Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue)) {
-      if ($entry.DisplayName -like "$AppName*" -and $entry.DisplayIcon) {
-        $exe = ($entry.DisplayIcon -split ',')[0].Trim('"')
-        if (Test-Path -LiteralPath $exe) { return $exe }
-      }
-    }
-    return $null
-  }
 
   # VB-CABLE adds an output device named "CABLE Input".
   function Test-VirtualCable {
@@ -52,19 +39,53 @@
   } catch {
     throw "Couldn't find a published release at https://github.com/$Repo/releases ($($_.Exception.Message))"
   }
-  $asset = $release.assets | Where-Object { $_.name -match 'Setup.*\.exe$' } | Select-Object -First 1
-  if (-not $asset) { throw "The latest release ($($release.tag_name)) has no Windows installer attached." }
+  $asset = $release.assets | Where-Object { $_.name -match '^MusicOverlayer.*\.exe$' } | Select-Object -First 1
+  if (-not $asset) { throw "The latest release ($($release.tag_name)) has no Music Overlayer .exe attached." }
 
-  # 2. Download and install (per user, silent)
-  $setup = Join-Path $env:TEMP $asset.name
+  # 2. Download, then put it in place of the one there (per user, no admin)
+  $folder = Join-Path $env:LOCALAPPDATA "Programs\$AppName Native"
+  $exe = Join-Path $folder 'MusicOverlayer.exe'
+  $download = Join-Path $env:TEMP $asset.name
   Write-Step "Downloading $AppName $($release.tag_name)"
-  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $setup -UseBasicParsing
+  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $download -UseBasicParsing
 
-  Get-Process -Name $AppName -ErrorAction SilentlyContinue | Stop-Process -Force
+  if (Test-Path -LiteralPath $exe) {
+    # Asked to quit, it gives players back their volume and device first.
+    Start-Process -FilePath $exe -ArgumentList '--quit' -Wait
+    for ($i = 0; $i -lt 40 -and (Get-Process | Where-Object { $_.Path -eq $exe }); $i++) { Start-Sleep -Milliseconds 250 }
+    Get-Process | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+  }
   Write-Step "Installing $AppName"
-  $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
-  Remove-Item -LiteralPath $setup -ErrorAction SilentlyContinue
-  if ($process.ExitCode -ne 0) { throw "The installer stopped with exit code $($process.ExitCode)." }
+  $null = New-Item -ItemType Directory -Path $folder -Force
+  Move-Item -LiteralPath $download -Destination $exe -Force
+
+  # A Start menu shortcut, and an entry in Installed apps to remove it
+  $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$AppName.lnk"
+  $shell = New-Object -ComObject WScript.Shell
+  $link = $shell.CreateShortcut($shortcut)
+  $link.TargetPath = $exe
+  $link.WorkingDirectory = $folder
+  $link.Save()
+  $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicOverlayerNative'
+  # Quoted for the command below: a name like O'Brien in the path stays one string.
+  $qExe, $qFolder, $qShortcut = ($exe, $folder, $shortcut) | ForEach-Object { $_ -replace "'", "''" }
+  $remove = "`$exe = '$qExe'; Start-Process -FilePath `$exe -ArgumentList '--quit' -Wait -ErrorAction SilentlyContinue; " +
+    "for (`$i = 0; `$i -lt 40 -and (Get-Process | Where-Object { `$_.Path -eq `$exe }); `$i++) { Start-Sleep -Milliseconds 250 }; " +
+    "Get-Process | Where-Object { `$_.Path -eq `$exe } | Stop-Process -Force; " +
+    "Remove-Item -LiteralPath '$qFolder' -Recurse -Force; Remove-Item -LiteralPath '$qShortcut' -Force -ErrorAction SilentlyContinue; " +
+    "Remove-Item -LiteralPath '$key' -Recurse -Force"
+  $null = New-Item -Path $key -Force
+  $values = @{
+    DisplayName = $AppName
+    DisplayVersion = ($release.tag_name -replace '^\D+', '')
+    Publisher = 'ITX'
+    DisplayIcon = $exe
+    InstallLocation = $folder
+    UninstallString = "powershell.exe -NoProfile -WindowStyle Hidden -Command `"$remove`""
+  }
+  foreach ($name in $values.Keys) { Set-ItemProperty -Path $key -Name $name -Value $values[$name] }
+  Set-ItemProperty -Path $key -Name NoModify -Value 1 -Type DWord
+  Set-ItemProperty -Path $key -Name NoRepair -Value 1 -Type DWord
 
   # 3. The music-only equalizer needs VB-CABLE
   $restartNeeded = $false
@@ -90,18 +111,15 @@
         Start-Process -FilePath $cableSetup -ArgumentList '-i', '-h' -Verb RunAs -Wait
         $restartNeeded = $true
       } catch {
-        Write-Warning "Couldn't set up VB-CABLE ($($_.Exception.Message)). You can set it up later from the equalizer panel in $AppName."
+        Write-Warning "Couldn't set up VB-CABLE ($($_.Exception.Message)). You can set it up later from the equalizer in $AppName."
       }
       Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
 
   # 4. Start the app
-  $exe = Find-App
-  if ($exe) {
-    Write-Step "Starting $AppName"
-    Start-Process -FilePath $exe
-  }
+  Write-Step "Starting $AppName"
+  Start-Process -FilePath $exe
 
   Write-Host ''
   Write-Host "$AppName $($release.tag_name) is installed. Its icon is in the system tray; right-click it for settings." -ForegroundColor Green
@@ -109,4 +127,7 @@
     Write-Host 'Restart Windows to finish setting up the equalizer.' -ForegroundColor Yellow
   }
   Write-Host "To uninstall: Windows Settings > Apps > Installed apps > $AppName."
+  if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA "Programs\$AppName\$AppName.exe")) {
+    Write-Host "The older version (1.4.0 and before) is still installed. Run only one of them at a time; you can remove the old one in Installed apps." -ForegroundColor Yellow
+  }
 }

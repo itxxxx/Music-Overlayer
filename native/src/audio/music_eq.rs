@@ -1,5 +1,6 @@
-//! The music-only equalizer and the volume boost: sends the shown player to VB-CABLE, turns
-//! it down to a whisper there, and runs the pipeline. Also every player's volume.
+//! The music-only equalizer and the volume boost: sends the shown player (or the apps picked) to
+//! VB-CABLE, turns it down to a whisper there, and runs the pipeline. Also every app's volume, and
+//! the list of apps that can be picked (`apps`).
 //!
 //! The decisions are in `controller` (a port of src/main/eq/music-eq.ts); the Windows side
 //! (resources/media-native.cs and the routing and volume commands of media-bridge.cs) is in
@@ -12,6 +13,7 @@
 //! stuck on the cable, so every change is recorded in the settings (whispering, routed_apps)
 //! until it has been undone, by this run or the next one.
 
+mod apps;
 mod controller;
 mod devices;
 mod routing;
@@ -20,14 +22,15 @@ mod setup;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
 use crate::audio::pipeline::Pipeline;
-use crate::model::{EqSettings, MusicEqStatus, PipelineRequest, Settings, Track};
-use controller::{Backend, CableInfo, Controller, Records, RouteResult, WHISPER_CEILING};
+use crate::model::{AudioApp, EqSettings, MusicEqStatus, PipelineRequest, Settings, Track};
+use controller::{Backend, CableInfo, Controller, Records, RouteResult, Sound, WHISPER_CEILING};
 use routing::Routing;
 use sessions::Sessions;
 
@@ -47,6 +50,15 @@ const VOLUME_SOON_MS: u64 = 100;
 /// After a route or unroute, the player's sound shows up as a new session: read the sessions
 /// often for this long.
 const AFTER_ROUTE: Duration = Duration::from_millis(4000);
+/// The picked apps' sound is read this often while one of them is on the cable, else less often.
+const SOUNDS_BUSY_MS: u64 = 500;
+const SOUNDS_IDLE_MS: u64 = 1500;
+/// The list of apps is made again this often while it's on screen.
+const LIST_MS: u64 = 1000;
+/// An app counts as playing for this long after its sound was last above SILENCE: the meter is
+/// only read once a second, and a quiet moment mustn't make it flicker.
+const PLAYING_HOLD_MS: u64 = 2500;
+const SILENCE: f32 = 2e-5;
 /// The worker looks around at least this often.
 const MAX_SLEEP_MS: u64 = 10_000;
 /// Dropping MusicEq without shut_down still gives everything back, waiting at most this long.
@@ -106,13 +118,18 @@ impl Backend for WinAudio {
         if n == 0 && why.is_empty() {
             why = "the player isn't playing through any output device yet".into();
         }
-        RouteResult { app: app.to_string(), n, why, exited: false }
+        RouteResult { app: app.to_string(), n, why, ..RouteResult::default() }
     }
 
     fn unroute(&mut self, app: &str) -> RouteResult {
         self.sessions.refresh_soon(AFTER_ROUTE);
-        let n = if app == "*" { self.routing.unroute_all(&mut self.sessions) } else { self.routing.unroute(&mut self.sessions, app) };
-        RouteResult { app: app.to_string(), n, why: String::new(), exited: false }
+        let (n, failed) = if app == "*" {
+            self.routing.unroute_all(&mut self.sessions)
+        } else {
+            let (n, refused) = self.routing.unroute(&mut self.sessions, app);
+            (n, if refused { vec![app.to_string()] } else { Vec::new() })
+        };
+        RouteResult { app: app.to_string(), n, failed, ..RouteResult::default() }
     }
 
     fn whisper(&mut self, app: &str, level: f32, cable: &str) -> usize {
@@ -121,6 +138,18 @@ impl Backend for WinAudio {
 
     fn restore(&mut self, app: &str, level: f32, cable: &str) -> usize {
         self.sessions.restore(app, level, cable, WHISPER_CEILING)
+    }
+
+    fn sounding(&mut self, app: &str, cable: &str) -> bool {
+        self.sessions.sounding_on(app, cable)
+    }
+
+    fn mute(&mut self, app: &str, muted: bool, cable: &str) {
+        self.sessions.set_muted_on(app, muted, cable);
+    }
+
+    fn set_elsewhere(&mut self, app: &str, level: Option<f32>, muted: Option<bool>, cable: &str) -> usize {
+        self.sessions.set_elsewhere(app, level, muted, cable)
     }
 }
 
@@ -143,6 +172,10 @@ enum Msg {
     SetMuted(String, bool),
     InstallCable,
     InstallDone(Result<(), String>),
+    /// The list of apps is on screen (or not any more).
+    WantApps(bool),
+    /// An app's friendly name, for the status line.
+    Named(String, String),
     /// The pipeline's status changed.
     Wake,
     /// Answered with the records as they're left, None if the worker never had them.
@@ -159,6 +192,7 @@ struct Shared {
     volume: Option<(String, f32)>,
     /// The level shown while it's turned down on the cable (the make-up gain follows it).
     whisper: Option<(String, f32)>,
+    apps: Arc<Vec<AudioApp>>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -171,6 +205,7 @@ pub struct MusicEq {
     sent: Option<Input>,
     seen_version: u64,
     done: bool,
+    apps_wanted: AtomicBool,
 }
 
 impl MusicEq {
@@ -188,7 +223,7 @@ impl MusicEq {
         if let Err(error) = spawned {
             lock(&shared).status.error = Some(format!("Couldn't start the music equalizer: {error}"));
         }
-        MusicEq { tx, shared, sent: None, seen_version: 0, done: false }
+        MusicEq { tx, shared, sent: None, seen_version: 0, done: false, apps_wanted: AtomicBool::new(false) }
     }
 
     /// Called every frame with what's shown: cheap; does its work on its own thread. Returns
@@ -219,6 +254,8 @@ impl MusicEq {
                 whispering: settings.whispering.clone(),
                 routed_apps: settings.routed_apps.clone(),
                 cable_installed_at: settings.cable_installed_at,
+                levels_before: settings.levels_before.clone(),
+                levels_chosen: settings.levels_chosen.clone(),
             });
             let _ = self.tx.send(Msg::Input(Box::new(input.clone()), records));
             self.sent = Some(input);
@@ -265,14 +302,32 @@ impl MusicEq {
                     }
                 }
             }
+            change_app(&mut shared.apps, app_id, |app| app.volume = Some(level));
         }
         let _ = self.tx.send(Msg::SetVolume(app_id.to_string(), level));
     }
 
     /// Mutes or unmutes the app in the Windows mixer (the bridge's "mute" command).
-    #[allow(dead_code)]
     pub fn set_muted(&self, app_id: &str, muted: bool) {
+        if app_id.is_empty() {
+            return;
+        }
+        change_app(&mut lock(&self.shared).apps, app_id, |app| app.muted = muted);
         let _ = self.tx.send(Msg::SetMuted(app_id.to_string(), muted));
+    }
+
+    /// The apps that can be equalized: those with sound first, then other open ones. Empty until
+    /// the first look after `want_apps(true)`.
+    pub fn apps(&self) -> Arc<Vec<AudioApp>> {
+        lock(&self.shared).apps.clone()
+    }
+
+    /// Whether the list of apps is on screen: only then is it kept up to date. Cheap; called
+    /// every frame.
+    pub fn want_apps(&self, wanted: bool) {
+        if self.apps_wanted.swap(wanted, Ordering::Relaxed) != wanted {
+            let _ = self.tx.send(Msg::WantApps(wanted));
+        }
     }
 
     /// Downloads and runs VB-CABLE's setup.
@@ -314,10 +369,21 @@ impl Drop for MusicEq {
     }
 }
 
+/// Shown at once in the list, so a slider doesn't jump back until the next look.
+fn change_app(apps: &mut Arc<Vec<AudioApp>>, id: &str, change: impl FnOnce(&mut AudioApp)) {
+    if let Some(i) = apps.iter().position(|app| app.id == id) {
+        change(&mut Arc::make_mut(apps)[i]);
+    }
+}
+
 fn copy_records(records: &Records, settings: &mut Settings) -> bool {
     let changed = settings.whispering != records.whispering
         || settings.routed_apps != records.routed_apps
-        || settings.cable_installed_at != records.cable_installed_at;
+        || settings.cable_installed_at != records.cable_installed_at
+        || settings.levels_before != records.levels_before
+        || settings.levels_chosen != records.levels_chosen;
+    settings.levels_before = records.levels_before.clone();
+    settings.levels_chosen = records.levels_chosen.clone();
     settings.whispering = records.whispering.clone();
     settings.routed_apps = records.routed_apps.clone();
     settings.cable_installed_at = records.cable_installed_at;
@@ -345,6 +411,17 @@ struct Worker {
     volume: Option<(String, f32)>,
     /// Watched apps that had sound at the last look.
     present: HashSet<String>,
+    next_sounds: u64,
+    sounds_read_at: u64,
+    /// Picked apps whose name was asked for.
+    named: HashSet<String>,
+    apps_wanted: bool,
+    next_list: u64,
+    /// When each app's sound was last above silence.
+    heard_at: HashMap<String, u64>,
+    lister: Sender<apps::Ask>,
+    /// Apps given their chosen level again in this run.
+    reapplied: HashSet<String>,
 }
 
 impl Worker {
@@ -355,6 +432,16 @@ impl Worker {
             pipeline_repaint();
             let _ = pipeline_tx.send(Msg::Wake);
         });
+        let (list_shared, list_repaint, name_tx) = (shared.clone(), repaint.clone(), tx.clone());
+        let lister = apps::start(
+            move |apps| {
+                lock(&list_shared).apps = apps;
+                list_repaint();
+            },
+            move |app, name| {
+                let _ = name_tx.send(Msg::Named(app, name));
+            },
+        );
         Worker {
             shared,
             repaint,
@@ -372,6 +459,14 @@ impl Worker {
             volume_read_at: 0,
             volume: None,
             present: HashSet::new(),
+            next_sounds: 0,
+            sounds_read_at: 0,
+            named: HashSet::new(),
+            apps_wanted: false,
+            next_list: 0,
+            heard_at: HashMap::new(),
+            lister,
+            reapplied: HashSet::new(),
         }
     }
 
@@ -434,6 +529,9 @@ impl Worker {
                 let input = self.input.as_ref().expect("just set");
                 if previous.as_ref().is_none_or(|p| p.eq != input.eq || p.boosts != input.boosts) {
                     let (eq, boosts) = (input.eq.clone(), input.boosts.clone());
+                    // Picked apps are process names: only that process is theirs.
+                    self.controller.backend.sessions.by_exe(&eq.apps);
+                    self.next_sounds = now;
                     self.controller.set_eq(&eq, &boosts, now);
                 }
                 let (app, name, playing) = (input.app.clone(), input.name.clone(), input.playing);
@@ -445,7 +543,20 @@ impl Worker {
                 }
             }
             Msg::SetMuted(app, muted) => {
+                self.controller.note_muted(&app, muted);
+                self.note_level_before(&app);
+                self.controller.records_mut().levels_chosen.entry(app.clone()).or_default().1 = Some(muted);
                 self.controller.backend.sessions.set_muted(&app, muted);
+                self.next_list = now;
+            }
+            Msg::WantApps(wanted) => {
+                self.apps_wanted = wanted;
+                self.next_list = now;
+            }
+            Msg::Named(app, name) => {
+                if self.started {
+                    self.controller.set_name(&app, &name, now);
+                }
             }
             Msg::InstallCable => {
                 if self.started && !self.controller.installing() {
@@ -483,14 +594,63 @@ impl Worker {
 
     fn set_volume(&mut self, app: &str, level: f32) {
         let now = self.now();
+        if self.started {
+            self.controller.records_mut().levels_chosen.entry(app.to_string()).or_default().0 = Some(level);
+        }
         // One turned down on the cable keeps its whisper: the make-up gain follows instead.
         if self.started && self.controller.set_whisper_level(app, level, now) {
             self.step();
             return;
         }
+        self.note_level_before(app);
         // Every session it has, read fresh: moving it to the cable starts a new one.
         self.controller.backend.sessions.set_level(app, level, true);
         self.next_volume = now;
+        self.next_sounds = now;
+        self.next_list = now;
+    }
+
+    /// Notes the app's own level and mute before the overlay first changes them, to give back
+    /// when it closes. Kept from an earlier run that couldn't give it back.
+    fn note_level_before(&mut self, app: &str) {
+        if !self.started || self.controller.records().levels_before.contains_key(app) {
+            return;
+        }
+        if let Some(volume) = self.controller.backend.sessions.get(app, &|_| None) {
+            self.controller.records_mut().levels_before.insert(app.to_string(), (volume.level, volume.muted));
+        }
+    }
+
+    /// Apps with a level picked in the overlay get it again once they're there.
+    fn reapply_levels(&mut self) {
+        let waiting: Vec<(String, (Option<f32>, Option<bool>))> =
+            self.controller.records().levels_chosen.iter().filter(|(app, _)| !self.reapplied.contains(*app)).map(|(app, chosen)| (app.clone(), *chosen)).collect();
+        for (app, (level, muted)) in waiting {
+            if !self.controller.backend.sessions.has_sessions(&app) {
+                continue;
+            }
+            self.reapplied.insert(app.clone());
+            if let Some(level) = level {
+                self.set_volume(&app, level);
+            }
+            if let Some(muted) = muted {
+                self.note_level_before(&app);
+                self.controller.backend.sessions.set_muted(&app, muted);
+            }
+        }
+    }
+
+    /// Closing: every app the overlay changed gets its own level and mute back.
+    fn give_levels_back(&mut self) {
+        let before = self.controller.records().levels_before.clone();
+        for (app, (level, muted)) in before {
+            let set = self.controller.backend.sessions.set_level(&app, level, true);
+            self.controller.backend.sessions.set_muted(&app, muted);
+            if set > 0 {
+                crate::log::log("music-eq", &format!("gave {app} its own volume back ({}%) on quit", (level * 100.0).round()));
+                self.controller.records_mut().levels_before.remove(&app);
+            }
+        }
     }
 
     fn wake_at(&self) -> Option<u64> {
@@ -503,6 +663,15 @@ impl Worker {
             if self.controller.wants_volume() {
                 wake = wake.min(self.volume_read_at + VOLUME_SOON_MS);
             }
+        }
+        if !self.controller.picked_apps().is_empty() {
+            wake = wake.min(self.next_sounds);
+            if self.controller.wants_sounds() {
+                wake = wake.min(self.sounds_read_at + VOLUME_SOON_MS);
+            }
+        }
+        if self.apps_wanted {
+            wake = wake.min(self.next_list);
         }
         Some(self.controller.wake_at().map_or(wake, |at| at.min(wake)))
     }
@@ -517,7 +686,12 @@ impl Worker {
             self.next_cable = now + CABLE_CHECK_MS;
         }
         if now >= self.next_exited {
-            for app in self.controller.backend.routing.take_exited() {
+            let exited = self.controller.backend.routing.take_exited();
+            if !exited.is_empty() {
+                // What's left of them is read again, without the processes that quit.
+                self.controller.backend.sessions.refresh_soon(AFTER_ROUTE);
+            }
+            for app in exited {
                 self.controller.app_exited(&app, now);
             }
             self.next_exited = now + EXITED_CHECK_MS;
@@ -531,6 +705,7 @@ impl Worker {
             if !appeared.is_empty() {
                 self.controller.apps_seen(&appeared, now);
             }
+            self.reapply_levels();
             self.next_presence = now + PRESENCE_CHECK_MS;
         }
         now = self.now();
@@ -546,11 +721,73 @@ impl Worker {
         } else {
             self.volume = None;
         }
+        now = self.now();
+        self.read_sounds(now);
+        if self.apps_wanted && now >= self.next_list {
+            self.list_apps(now);
+        }
         let status = self.pipeline.status();
         self.controller.observe_pipeline(status.running, status.error.as_deref(), status.loud, now);
         self.controller.timer(now);
         self.drive_pipeline();
         self.publish(false);
+    }
+
+    /// The picked apps' sound, for the controller. Their names are asked for once they're seen.
+    fn read_sounds(&mut self, now: u64) {
+        let picked = self.controller.picked_apps();
+        if picked.is_empty() {
+            return;
+        }
+        let soon = self.controller.wants_sounds() && now >= self.sounds_read_at + VOLUME_SOON_MS;
+        if now < self.next_sounds && !soon {
+            return;
+        }
+        let cable = self.controller.cable_id().unwrap_or_default().to_string();
+        let sessions = &mut self.controller.backend.sessions;
+        sessions.refresh_if_older(Duration::from_millis(SOUNDS_BUSY_MS * 2));
+        let sounds: Vec<(String, Sound)> = picked.iter().map(|app| (app.clone(), sessions.sound_of(app, &cable))).collect();
+        for app in &picked {
+            if !self.named.contains(app)
+                && !self.controller.has_name(app)
+                && let Some((path, pid)) = self.controller.backend.sessions.path_of(app)
+            {
+                self.named.insert(app.clone());
+                let _ = self.lister.send(apps::Ask::Name(app.clone(), path, pid));
+            }
+        }
+        self.controller.set_sounds(&sounds, now);
+        self.sounds_read_at = now;
+        self.next_sounds = now + if self.controller.busy() { SOUNDS_BUSY_MS } else { SOUNDS_IDLE_MS };
+    }
+
+    /// What the mixer has, for the list of apps (made on its own thread, with the open ones).
+    fn list_apps(&mut self, now: u64) {
+        self.next_list = now + LIST_MS;
+        let cable = self.controller.cable_id().unwrap_or_default().to_string();
+        let sessions = &mut self.controller.backend.sessions;
+        sessions.refresh_if_older(Duration::from_millis(LIST_MS - 100));
+        let mixer = sessions.apps(&cable);
+        let ids: Vec<String> = mixer.iter().map(|app| app.id.clone()).collect();
+        sessions.by_exe(&ids);
+        let mut heard = Vec::new();
+        for app in mixer {
+            if app.sound.playing && app.peak > SILENCE {
+                self.heard_at.insert(app.id.clone(), now);
+            }
+            let playing = self.heard_at.get(&app.id).is_some_and(|at| now.saturating_sub(*at) < PLAYING_HOLD_MS);
+            heard.push(apps::Heard {
+                volume: self.controller.whisper_level(&app.id).or(app.sound.level).or(app.sound.cable),
+                muted: self.controller.muted(&app.id).or(app.sound.muted).or(app.sound.cable_muted).unwrap_or(false),
+                equalized: self.controller.equalizing(&app.id),
+                playing,
+                id: app.id,
+                path: app.path,
+                pid: app.pid,
+            });
+        }
+        self.heard_at.retain(|_, at| now.saturating_sub(*at) < PLAYING_HOLD_MS);
+        let _ = self.lister.send(apps::Ask::List(heard));
     }
 
     fn drive_pipeline(&mut self) {
@@ -604,8 +841,15 @@ impl Worker {
             return None;
         }
         let now = self.now();
+        // No make-up gain from here on: an app given its volume back on the cable while its sound
+        // is still on its way there can't come out many times too loud.
+        if let Some(request) = self.controller.request().filter(|request| request.run) {
+            let eq = self.input.as_ref().map(|input| input.eq.clone()).unwrap_or_default();
+            self.pipeline.set(&PipelineRequest { makeup: 1.0, ceiling: 1.0, ..request }, &eq);
+        }
         self.controller.shut_down(now);
-        // The pipeline stops first (no make-up gain), as the controller asked.
+        self.give_levels_back();
+        // Then the pipeline stops, as the controller asked.
         self.drive_pipeline();
         self.publish(false);
         Some(self.controller.records().clone())
@@ -694,7 +938,7 @@ mod live {
         let cable = audio.cable().id.expect("no cable");
         let app = "opera.exe";
         let where_ = |audio: &mut WinAudio| {
-            let pids = sessions::all_process_ids(app);
+            let pids = sessions::all_process_ids(app, false);
             let on: Vec<String> = pids.iter().filter_map(|&pid| audio.routing.device_of(pid).map(|d| format!("{pid}->{}", &d[..d.len().min(20)]))).collect();
             format!("{} processes, {} not on the default: {on:?}", pids.len(), on.len())
         };
@@ -703,6 +947,7 @@ mod live {
         println!("route: n={} why={:?}", routed.n, routed.why);
         println!("routed: {}", where_(&mut audio));
         let star = Backend::unroute(&mut audio, "*");
+        println!("refused: {:?}", star.failed);
         println!("unroute *: n={}", star.n);
         println!("after *: {}", where_(&mut audio));
         let by_name = Backend::unroute(&mut audio, app);
@@ -717,7 +962,7 @@ mod live {
         com();
         let mut audio = WinAudio::default();
         println!("state cable: {:?}", audio.cable().id);
-        for pid in sessions::all_process_ids("opera.exe") {
+        for pid in sessions::all_process_ids("opera.exe", false) {
             if let Some(device) = audio.routing.device_of(pid) {
                 println!("state route: {pid} -> {device}");
             }
@@ -736,7 +981,7 @@ mod live {
         let app = "opera.exe";
         let on_cable = || {
             let mut audio = WinAudio::default();
-            sessions::all_process_ids(app).into_iter().filter(|&pid| audio.routing.device_of(pid).is_some()).count()
+            sessions::all_process_ids(app, false).into_iter().filter(|&pid| audio.routing.device_of(pid).is_some()).count()
         };
         let mut settings = Settings::default();
         settings.eq.enabled = true;

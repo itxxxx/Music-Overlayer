@@ -36,6 +36,8 @@ struct State {
     want_bars: bool,
     want_beat: bool,
     want_pulse: bool,
+    /// How much an equalizer raised the bass over the rest of what's heard.
+    bass_lift: f32,
     quit: bool,
     /// The capture is open now.
     capturing: bool,
@@ -81,7 +83,7 @@ pub struct Levels {
 impl Levels {
     /// Captures the default output device (loopback) on its own thread while wanted.
     pub fn start(repaint: impl Fn() + Send + Sync + 'static) -> Levels {
-        let shared = Arc::new(Shared { state: Mutex::new(State::default()), wake: Condvar::new(), repaint: Box::new(repaint) });
+        let shared = Arc::new(Shared { state: Mutex::new(State { bass_lift: 1.0, ..State::default() }), wake: Condvar::new(), repaint: Box::new(repaint) });
         let worker = Arc::clone(&shared);
         // Without the thread nothing is measured: the bars stay at rest and there's no beat.
         let _ = std::thread::Builder::new().name("levels".into()).spawn(move || run(&worker));
@@ -114,6 +116,11 @@ impl Levels {
             drop(state);
             self.shared.wake.notify_all();
         }
+    }
+
+    /// How much an equalizer raises the bass over the rest of the sound (1: not at all).
+    pub fn set_bass_lift(&self, lift: f32) {
+        self.shared.lock().bass_lift = lift;
     }
 
     /// When the last beat was heard, and its strength (0..=1).
@@ -238,7 +245,8 @@ impl Worker {
 
     fn capture_from(&mut self, shared: &Shared, enumerator: &windows::Win32::Media::Audio::IMMDeviceEnumerator, loopback: &capture::Loopback) -> windows::core::Result<()> {
         let rate = loopback.sample_rate;
-        let mut pulse = Pulse::new();
+        // Started afresh whenever beats are wanted again: it keeps the beat by the samples heard.
+        let mut pulse: Option<Pulse> = None;
         let mut samples = Vec::with_capacity(4096);
         let mut silence = Vec::new();
         let started = Instant::now();
@@ -249,7 +257,7 @@ impl Worker {
         let mut next_estimate = started + ESTIMATE_EVERY;
         let mut next_device_check = started + DEVICE_CHECK;
         loop {
-            let (want_bars, want_beat, want_pulse, generation) = {
+            let (want_bars, want_beat, want_pulse, bass_lift, generation) = {
                 let state = shared.lock();
                 if !state.needs_capture() {
                     return Ok(());
@@ -258,7 +266,7 @@ impl Worker {
                 if !state.needs_capture() {
                     return Ok(());
                 }
-                (state.want_bars, state.want_beat && !state.beat_done, state.want_pulse, state.beat_generation)
+                (state.want_bars, state.want_beat && !state.beat_done, state.want_pulse, state.bass_lift, state.beat_generation)
             };
             if generation != self.generation {
                 self.generation = generation;
@@ -274,8 +282,18 @@ impl Worker {
                 if want_beat {
                     self.measurement.feed(&samples, rate);
                 }
-                if want_pulse && let Some(strength) = pulse.feed(&samples, rate) {
-                    shared.lock().pulse = Some((now, strength));
+                if !want_pulse {
+                    pulse = None;
+                } else if let Some(beat) = pulse.get_or_insert_with(Pulse::new).feed(&samples, rate, bass_lift) {
+                    // The samples end about now. A beat due a moment from now is told with its
+                    // own time, so it shows on the beat rather than after it.
+                    let at = if beat.ago >= 0.0 { now.checked_sub(Duration::from_secs_f32(beat.ago)).unwrap_or(now) } else { now + Duration::from_secs_f32(-beat.ago) };
+                    let mut state = shared.lock();
+                    state.pulse = match state.pulse {
+                        Some((when, strength)) if beat.again => Some((when, strength.max(beat.strength))),
+                        _ => Some((at, beat.strength)),
+                    };
+                    drop(state);
                     (shared.repaint)();
                 }
             } else if now.duration_since(last_audio) > SILENT_AFTER {
@@ -285,6 +303,15 @@ impl Worker {
                     silence.resize(missing.min(FFT_SIZE), 0.0);
                     self.push_ring(&silence);
                     fed_until = now;
+                    // Silence takes time too, for keeping the beat: no beat is told in it.
+                    if let Some(pulse) = pulse.as_mut() {
+                        let mut left = missing;
+                        while left > 0 {
+                            let n = left.min(silence.len());
+                            let _ = pulse.feed(&silence[..n], rate, bass_lift);
+                            left -= n;
+                        }
+                    }
                 }
             }
 
@@ -455,6 +482,7 @@ mod tests {
         measure("capturing beat only", 5, &|| {});
         println!("beat so far: {:?} (needs 10 s or more of music with a beat)", levels.beat());
         levels.set_wanted(false, false);
+        levels.set_pulse_wanted(false);
         std::thread::sleep(Duration::from_millis(300));
         assert!(!levels.shared.lock().capturing, "closed when nothing wants it");
         assert_eq!(levels.bars(5), vec![0.0; 5]);
@@ -477,6 +505,58 @@ mod tests {
             if done {
                 break;
             }
+        }
+    }
+
+    /// The beats of what the PC plays for 20 s (kept in memory only), with the clock and without:
+    /// `cargo test --release -- --ignored --nocapture levels_live_pulse`.
+    #[test]
+    #[ignore]
+    fn levels_live_pulse() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let enumerator = capture::enumerator().expect("device enumerator");
+        let loopback = capture::Loopback::open(&enumerator).expect("loopback");
+        let rate = loopback.sample_rate;
+        let mut samples = Vec::new();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(POLL);
+            loopback.read(&mut samples).expect("read");
+        }
+        if samples.iter().all(|&x| x == 0.0) {
+            println!("silent: nothing is playing");
+            return;
+        }
+        let chunk = rate as usize / 100;
+        for (name, mut pulse) in [("hits only", Pulse::hits_only()), ("with clock", Pulse::new())] {
+            let mut beats: Vec<(f32, f32)> = Vec::new();
+            for (i, block) in samples.chunks(chunk).enumerate() {
+                if let Some(beat) = pulse.feed(block, rate, 1.0) {
+                    let at = (i + 1) as f32 * 0.01 - beat.ago;
+                    match beats.last_mut() {
+                        Some(last) if beat.again => last.1 = last.1.max(beat.strength),
+                        _ => beats.push((at, beat.strength)),
+                    }
+                }
+            }
+            let mut apart: Vec<f32> = beats.windows(2).map(|w| w[1].0 - w[0].0).collect();
+            apart.sort_by(f32::total_cmp);
+            let median = apart.get(apart.len() / 2).copied().unwrap_or(0.0);
+            let steady = apart.iter().filter(|&&a| median > 0.0 && (a / median - (a / median).round()).abs() < 0.06 && (a / median).round() >= 1.0).count();
+            let gaps = apart.iter().filter(|&&a| median > 0.0 && a > median * 1.5).count();
+            println!(
+                "{name}: {} beats in 20 s, median {:.3} s apart ({:.1} BPM), {steady}/{} a whole number of beats apart, {gaps} gaps of a beat or more",
+                beats.len(),
+                median,
+                if median > 0.0 { 60.0 / median } else { 0.0 },
+                apart.len()
+            );
+            let line: Vec<String> = beats.iter().map(|&(at, strength)| format!("{at:.2}:{strength:.1}")).collect();
+            println!("  {}", line.join(" "));
+            let heard: Vec<String> = pulse.hit_trace().iter().map(|&(at, _, strength, clarity, fired)| format!("{at:.2}:{strength:.1}/{clarity:.1}{}", if fired { "!" } else { "" })).collect();
+            println!("  hits heard (strength/clarity, ! strong enough alone): {}", heard.join(" "));
         }
     }
 

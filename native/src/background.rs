@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use eframe::egui::ColorImage;
+use eframe::egui::{Color32, ColorImage};
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{AnimationDecoder, Frames, ImageFormat, ImageReader, RgbaImage};
 use regex::Regex;
+
+use crate::ui::art::{self, Palette};
 
 /// Kinds of files that can be picked.
 pub const EXTENSIONS: &str = "*.gif;*.png;*.jpg;*.jpeg;*.jfif;*.webp;*.bmp";
@@ -23,13 +25,27 @@ pub const SOURCE_MAX: usize = 4000;
 const MAX_BYTES: u64 = 60_000_000;
 const MAX_PIXELS: u64 = 64_000_000;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(40);
-/// Frames are kept no larger than it takes to cover the card (320x470 points): at 200% for a
-/// still picture, at 150% for a moving one.
-const STILL: (f32, f32) = (640.0, 940.0);
-const MOVING: (f32, f32) = (480.0, 705.0);
+/// What a picture is for.
+#[derive(Clone, Copy)]
+pub struct Use {
+    /// Its downloads are kept under this name.
+    name: &'static str,
+    /// Frames are kept no larger than it takes to cover this: a still picture's, and a moving one's.
+    still: (f32, f32),
+    moving: (f32, f32),
+}
+
+/// Behind the card (320x470 points): at 200% for a still picture, at 150% for a moving one.
+const CARD: Use = Use { name: "background", still: (640.0, 940.0), moving: (480.0, 705.0) };
+/// Instead of the logo.
+pub const LOGO: Use = Use { name: "logo", still: (320.0, 320.0), moving: (224.0, 224.0) };
+
 const SIDE_MAX: f32 = 4096.0;
 /// Frames closer together than this are skipped: 25 a second look the same and cost less.
 const MIN_GAP: Duration = Duration::from_millis(38);
+
+/// A picture is made small enough to be blurred by this many of its pixels.
+const SIGMA: f32 = 1.42;
 
 /// Frames this late don't make the next ones come sooner.
 const LATE: Duration = Duration::from_millis(150);
@@ -45,9 +61,27 @@ pub enum Status {
     Failed(String),
 }
 
+/// What's done to the picture itself. (Darkening and zooming happen while it's drawn.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// How blurred it is, in points on the card.
+    pub blur: f32,
+    /// How strong its colours are: 0 is black and white, 1 as they are.
+    pub color: f32,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look { blur: 0.0, color: 1.0 }
+    }
+}
+
 #[derive(Default)]
 struct State {
     source: String,
+    look: Look,
+    /// The picture's own colours.
+    palette: Option<Palette>,
     /// Goes up with every new source, so the thread notices and old frames aren't shown.
     generation: u64,
     moving: bool,
@@ -57,6 +91,7 @@ struct State {
 }
 
 struct Shared {
+    used: Use,
     state: Mutex<State>,
     wake: Condvar,
     repaint: Box<dyn Fn() + Send + Sync>,
@@ -74,8 +109,13 @@ pub struct Background {
 
 impl Background {
     /// `repaint` is called for every new frame, and when the status changes.
-    pub fn start(source: &str, repaint: impl Fn() + Send + Sync + 'static) -> Background {
-        let shared = Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), repaint: Box::new(repaint) });
+    pub fn start(source: &str, look: Look, repaint: impl Fn() + Send + Sync + 'static) -> Background {
+        Background::start_for(CARD, source, look, repaint)
+    }
+
+    /// The same for a picture that's used for something else.
+    pub fn start_for(used: Use, source: &str, look: Look, repaint: impl Fn() + Send + Sync + 'static) -> Background {
+        let shared = Arc::new(Shared { used, state: Mutex::new(State { look, ..State::default() }), wake: Condvar::new(), repaint: Box::new(repaint) });
         let worker = shared.clone();
         let _ = std::thread::Builder::new().name("background".into()).spawn(move || run(&worker));
         let background = Background { shared };
@@ -91,9 +131,28 @@ impl Background {
         state.source = source.to_owned();
         state.generation += 1;
         state.frame = None;
+        state.palette = None;
         state.status = if source.is_empty() { Status::None } else { Status::Loading };
         drop(state);
         self.shared.wake.notify_all();
+    }
+
+    /// Blurs or colours it differently: it's made again from its file, the old one stays meanwhile.
+    pub fn set_look(&self, look: Look) {
+        let mut state = self.shared.lock();
+        if state.look != look {
+            state.look = look;
+            if !state.source.is_empty() {
+                state.generation += 1;
+                drop(state);
+                self.shared.wake.notify_all();
+            }
+        }
+    }
+
+    /// The colours taken from the picture, once it's there (None: it has none).
+    pub fn palette(&self) -> Option<Palette> {
+        self.shared.lock().palette
     }
 
     /// Whether a moving picture moves now, or holds still.
@@ -143,10 +202,10 @@ fn run(shared: &Shared) {
             state.source.clone()
         };
         if source.is_empty() {
-            clean_cache(None);
+            clean_cache(shared.used.name, None);
             continue;
         }
-        if let Err(error) = load(&source).and_then(|bytes| play(shared, generation, &bytes)) {
+        if let Err(error) = load(&source, shared.used.name).and_then(|bytes| play(shared, generation, &bytes)) {
             crate::log::log("background", &error);
             let mut state = shared.lock();
             if state.generation == generation {
@@ -160,17 +219,17 @@ fn run(shared: &Shared) {
 
 // --- Getting the file ----------------------------------------------------------------------------
 
-fn load(source: &str) -> Result<Vec<u8>, String> {
+fn load(source: &str, name: &str) -> Result<Vec<u8>, String> {
     let lower = source.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        let cache = cache_file(source);
+        let cache = cache_file(source, name);
         if let Some(bytes) = cache.as_ref().and_then(|path| std::fs::read(path).ok()) {
             return Ok(bytes);
         }
         let bytes = download(source)?;
         if let Some(path) = cache {
             let saved = path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && std::fs::write(&path, &bytes).is_ok();
-            clean_cache(saved.then_some(path.as_path()));
+            clean_cache(name, saved.then_some(path.as_path()));
         }
         return Ok(bytes);
     }
@@ -253,28 +312,28 @@ fn picture_in_page(page: &str) -> Option<String> {
 }
 
 /// Where a link's picture is kept, so it isn't downloaded again at every start.
-fn cache_file(url: &str) -> Option<PathBuf> {
+fn cache_file(url: &str, name: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
-    Some(cache_dir()?.join(format!("background-{:016x}.img", hasher.finish())))
+    Some(cache_dir()?.join(format!("{name}-{:016x}.img", hasher.finish())))
 }
 
 fn cache_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Music Overlayer Native"))
 }
 
-/// Deletes the pictures of earlier links.
-fn clean_cache(keep: Option<&Path>) {
+/// Deletes the pictures of earlier links for the same use.
+fn clean_cache(name: &str, keep: Option<&Path>) {
     if cfg!(test) {
         return;
     }
     let Some(files) = cache_dir().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
     for path in files.flatten().map(|file| file.path()) {
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        if name.starts_with("background-") && name.ends_with(".img") && Some(path.as_path()) != keep {
+        let file = path.file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
+        if file.strip_prefix(name).is_some_and(|rest| rest.starts_with('-')) && file.ends_with(".img") && Some(path.as_path()) != keep {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -329,7 +388,7 @@ fn play(shared: &Shared, generation: u64, bytes: &[u8]) -> Result<(), String> {
             if owed < MIN_GAP && shown > 0 {
                 continue;
             }
-            if !publish(shared, generation, &frame.into_buffer(), MOVING) {
+            if !publish(shared, generation, &frame.into_buffer(), shared.used.moving) {
                 return Ok(());
             }
             shown += 1;
@@ -351,7 +410,7 @@ fn play(shared: &Shared, generation: u64, bytes: &[u8]) -> Result<(), String> {
         }
     }
     let image = reader().decode().map_err(broken)?.into_rgba8();
-    publish(shared, generation, &image, STILL);
+    publish(shared, generation, &image, shared.used.still);
     Ok(())
 }
 
@@ -364,12 +423,19 @@ fn delay(frame: &image::Frame) -> Duration {
 /// Hands a frame to the UI. False when another source has been set meanwhile.
 fn publish(shared: &Shared, generation: u64, image: &RgbaImage, cover: (f32, f32)) -> bool {
     let image = fit(image, cover);
-    let image = ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw());
+    let (look, colored) = {
+        let state = shared.lock();
+        (state.look, state.palette.is_some())
+    };
+    // From the first frame that has colours: some start black.
+    let palette = if colored { None } else { Palette::of_picture(&image) };
+    let image = dress(&image, look);
     let mut state = shared.lock();
     if state.quit || state.generation != generation {
         return false;
     }
     state.frame = Some(image);
+    state.palette = state.palette.or(palette);
     state.status = Status::Ready;
     drop(state);
     (shared.repaint)();
@@ -385,6 +451,41 @@ fn fit(image: &RgbaImage, (width, height): (f32, f32)) -> Cow<'_, RgbaImage> {
     }
     let size = |side: f32| ((side * scale).round() as u32).max(1);
     Cow::Owned(image::imageops::thumbnail(image, size(w), size(h)))
+}
+
+/// Blurs and colours a frame. A blurred one is made smaller first: there's nothing fine left to
+/// see in it, and a moving picture has to be quick.
+fn dress(image: &RgbaImage, look: Look) -> ColorImage {
+    let size = |image: &RgbaImage| [image.width() as usize, image.height() as usize];
+    let plain = |image: &RgbaImage| ColorImage::from_rgba_unmultiplied(size(image), image.as_raw());
+    if look == Look::default() {
+        return plain(image);
+    }
+    // The card is 320x470 points and the picture covers it.
+    let per_point = (image.width() as f32 / 320.0).min(image.height() as f32 / 470.0);
+    let mut sigma = look.blur * per_point;
+    let mut small = Cow::Borrowed(image);
+    if sigma > SIGMA {
+        let side = |side: u32| ((side as f32 * SIGMA / sigma).round() as u32).max(1);
+        small = Cow::Owned(image::imageops::thumbnail(image, side(image.width()), side(image.height())));
+        sigma = SIGMA;
+    }
+    let mut dressed = plain(&small);
+    let mut pixels: Vec<[f32; 4]> = dressed.pixels().iter().map(|c| c.to_array().map(f32::from)).collect();
+    if sigma > 0.3 {
+        // Three box passes are close to a gaussian this wide.
+        let radius = (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize;
+        let [w, h] = size(&small);
+        for _ in 0..3 {
+            art::box_blur(&mut pixels, w, h, radius);
+        }
+    }
+    for (to, [r, g, b, a]) in dressed.pixels_mut().iter_mut().zip(pixels) {
+        // Rounded by the half and the cast: round() is a slow call here, and this is every pixel.
+        let [r, g, b] = art::saturate([r, g, b], look.color).map(|v| (v.max(0.0).min(a) + 0.5) as u8);
+        *to = Color32::from_rgba_premultiplied(r, g, b, (a + 0.5) as u8);
+    }
+    dressed
 }
 
 /// Waits for the next frame's time, and for as long as nothing should move. False when there's
@@ -445,7 +546,7 @@ mod tests {
     #[test]
     fn a_gif_moves_only_while_it_should() {
         let path = temp("moves.gif", &gif(&[[255, 0, 0, 255], [0, 0, 255, 255]], (40, 30), 120));
-        let background = Background::start(&format!("file:///{}", path.display()), || {});
+        let background = Background::start(&format!("file:///{}", path.display()), Look::default(), || {});
         // The first frame comes even when nothing should move, then no other.
         let first = soon(|| background.take_frame());
         assert_eq!(first.resolution(), [40, 30]);
@@ -472,11 +573,53 @@ mod tests {
         let mut png = Vec::new();
         RgbaImage::from_pixel(4000, 2000, Rgba([10, 200, 30, 255])).write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
         let path = temp("big.png", &png);
-        let background = Background::start(&path.display().to_string(), || {});
+        let background = Background::start(&path.display().to_string(), Look::default(), || {});
         assert_eq!(soon(|| background.take_frame()).resolution(), [1880, 940]);
         let _ = std::fs::remove_file(path);
-        assert_eq!(fit(&RgbaImage::new(20_000, 10), STILL).dimensions(), (4096, 2));
-        assert_eq!(fit(&RgbaImage::new(300, 200), STILL).dimensions(), (300, 200));
+        assert_eq!(fit(&RgbaImage::new(20_000, 10), CARD.still).dimensions(), (4096, 2));
+        assert_eq!(fit(&RgbaImage::new(300, 200), CARD.still).dimensions(), (300, 200));
+    }
+
+    #[test]
+    fn blur_and_colour() {
+        // Red on the left, blue on the right.
+        let image = RgbaImage::from_fn(320, 470, |x, _| if x < 160 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+        let blurred = dress(&image, Look { blur: 16.0, color: 1.0 });
+        let [w, h] = blurred.resolution();
+        assert!(w < 80 && h < 120, "{w}x{h}");
+        let row = &blurred.pixels()[w * (h / 2)..w * (h / 2 + 1)];
+        assert!(row[0].r() > 250 && row[w - 1].b() > 250);
+        assert!(row[w / 2].r() > 80 && row[w / 2].b() > 80, "{:?}", row[w / 2]);
+        let grey = dress(&image, Look { blur: 0.0, color: 0.0 });
+        assert_eq!(grey.resolution(), [320, 470]);
+        assert!(grey.pixels().iter().all(|c| c.r().abs_diff(c.b()) <= 1 && c.a() == 255));
+        // Another look makes the same picture again, and its colours stay the picture's own.
+        let path = temp("look.png", &{
+            let mut png = Vec::new();
+            image.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+            png
+        });
+        let background = Background::start(&path.display().to_string(), Look::default(), || {});
+        assert_eq!(soon(|| background.take_frame()).resolution(), [320, 470]);
+        let palette = background.palette().unwrap();
+        background.set_look(Look { blur: 16.0, color: 0.0 });
+        assert_eq!(soon(|| background.take_frame()).resolution(), [w, h]);
+        assert_eq!((background.palette(), background.status()), (Some(palette), Status::Ready));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// cargo test --release -- --ignored --nocapture blur_time
+    #[test]
+    #[ignore]
+    fn blur_time() {
+        let image = RgbaImage::from_fn(480, 705, |x, y| Rgba([x as u8, y as u8, 99, 255]));
+        for blur in [2.0, 6.0, 12.0, 24.0] {
+            let start = Instant::now();
+            for _ in 0..20 {
+                dress(&image, Look { blur, color: 1.4 });
+            }
+            println!("blur {blur}: {:?} a frame", start.elapsed() / 20);
+        }
     }
 
     #[test]
@@ -492,7 +635,7 @@ mod tests {
             (text.to_str().unwrap(), "isn't a GIF"),
             (broken.to_str().unwrap(), "can't be read"),
         ] {
-            let background = Background::start(source, || {});
+            let background = Background::start(source, Look::default(), || {});
             let error = soon(|| match background.status() {
                 Status::Failed(error) => Some(error),
                 _ => None,
@@ -520,7 +663,7 @@ mod tests {
     #[ignore]
     fn background_link() {
         let link = std::env::var("BACKGROUND_LINK").expect("BACKGROUND_LINK");
-        let bytes = load(&link).unwrap();
+        let bytes = load(&link, CARD.name).unwrap();
         let format = image::guess_format(&bytes).unwrap();
         let start = Instant::now();
         let count = frames(&bytes, format).unwrap().map_or(1, |frames| frames.filter(Result::is_ok).count());

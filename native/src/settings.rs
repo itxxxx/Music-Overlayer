@@ -13,10 +13,19 @@ use std::path::{Path, PathBuf};
 const DIR_NAME: &str = "Music Overlayer Native";
 const FILE_NAME: &str = "settings.json";
 
-/// Where the settings live, or None when %APPDATA% isn't set (then nothing is saved).
-fn settings_path() -> Option<PathBuf> {
+/// The folder the settings live in, or None when %APPDATA% isn't set (then nothing is saved).
+pub fn folder() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(appdata).join(DIR_NAME).join(FILE_NAME))
+    Some(PathBuf::from(appdata).join(DIR_NAME))
+}
+
+fn settings_path() -> Option<PathBuf> {
+    Some(folder()?.join(FILE_NAME))
+}
+
+/// Settings from JSON as a file has them, as carefully as the file is read.
+pub fn from_json(text: &str) -> Settings {
+    sanitize(parse(text))
 }
 
 pub fn load() -> Settings {
@@ -97,6 +106,9 @@ fn repair_eq(value: Value) -> Value {
     if let Some(gains) = eq.get_mut("gains") {
         fix_gains(gains);
     }
+    if let Some(Value::Array(apps)) = eq.get_mut("apps") {
+        apps.retain(Value::is_string);
+    }
     if let Some(Value::Array(presets)) = eq.get_mut("user_presets") {
         for preset in presets.iter_mut() {
             if let Some(gains) = preset.get_mut("gains") {
@@ -128,11 +140,18 @@ fn sanitize(mut settings: Settings) -> Settings {
     };
     settings.idle_delay_ms = settings.idle_delay_ms.clamp(1000, 60_000);
     settings.background = crate::background::tidy(&settings.background);
-    settings.background_dim = if settings.background_dim.is_finite() {
-        settings.background_dim.clamp(0.0, 0.9)
-    } else {
-        Settings::default().background_dim
-    };
+    settings.logo_picture = crate::background::tidy(&settings.logo_picture);
+    let usual = Settings::default();
+    for (value, usual, least, most) in [
+        (&mut settings.background_dim, usual.background_dim, 0.0, 0.9),
+        (&mut settings.background_blur, usual.background_blur, 0.0, 40.0),
+        (&mut settings.background_color, usual.background_color, 0.0, 2.0),
+        (&mut settings.background_zoom, usual.background_zoom, 1.0, 4.0),
+        (&mut settings.logo_size, usual.logo_size, 0.6, 2.0),
+        (&mut settings.card_zoom, usual.card_zoom, 0.75, 1.5),
+    ] {
+        *value = if value.is_finite() { value.clamp(least, most) } else { usual };
+    }
     settings.eq = crate::eq::sanitize(settings.eq);
     for ids in [&mut settings.players.allowed, &mut settings.players.blocked] {
         ids.retain(|id| !id.is_empty() && id.len() < 300);
@@ -234,6 +253,21 @@ mod tests {
     }
 
     #[test]
+    fn logos_old_and_new_load() {
+        use crate::model::{LogoFinish, LogoStyle};
+        let settings = parse(r#"{ "logo": "cover", "logo_finish": "neon", "logo_motion": "spin" }"#);
+        assert_eq!((settings.logo, settings.logo_finish, settings.logo_motion), (LogoStyle::Cover, LogoFinish::Neon, crate::model::LogoMotion::Spin));
+        // The emblems and the style of earlier versions are gone: the usual ones stand in for them.
+        for old in ["sigil", "heart", "serpent", "whirl", "eye"] {
+            let settings = parse(&format!(r#"{{ "logo": "{old}", "logo_finish": "neon", "skin": "chrome" }}"#));
+            assert_eq!((settings.logo, settings.logo_finish, settings.skin), (LogoStyle::Cover, LogoFinish::Neon, crate::model::Skin::Classic));
+        }
+        // One this version doesn't know keeps the rest.
+        let settings = parse(r#"{ "logo": "comet", "logo_finish": "neon" }"#);
+        assert_eq!((settings.logo, settings.logo_finish), (LogoStyle::default(), LogoFinish::Neon));
+    }
+
+    #[test]
     fn garbage_gives_defaults() {
         assert_eq!(parse("not json"), Settings::default());
         assert_eq!(parse("[1, 2]"), Settings::default());
@@ -298,6 +332,8 @@ mod tests {
         let settings = sanitize(parse(r#"{ "background": " C:\\a b.gif ", "background_dim": 7, "beat_reaction": false }"#));
         assert_eq!((settings.background.as_str(), settings.background_dim, settings.beat_reaction), ("C:\\a b.gif", 0.9, false));
         assert_eq!(sanitize(parse(r#"{ "background": 3 }"#)).background, "");
+        let settings = sanitize(parse(r#"{ "background_blur": -3, "background_color": 9, "background_zoom": 0 }"#));
+        assert_eq!((settings.background_blur, settings.background_color, settings.background_zoom), (0.0, 2.0, 1.0));
     }
 
     #[test]

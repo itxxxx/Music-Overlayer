@@ -23,7 +23,7 @@ use windows::Storage::Streams::DataReader;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{IUnknown, Interface, RuntimeType};
 
-use crate::model::{Cover, MediaCommand, MediaSnapshot, Player, PlayerFilter, PlayerKind as Kind, RepeatMode, Track};
+use crate::model::{Cover, MediaCommand, MediaSnapshot, Player, PlayerFilter, PlayerKind as Kind, RepeatMode, SessionChoice, Track};
 
 /// GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing.
 const PLAYING: i32 = 4;
@@ -424,6 +424,9 @@ struct Worker {
     cover_read: bool,
     cover: Option<Arc<Cover>>,
     cover_schedule: Vec<Instant>,
+    /// The song before's artwork: a browser often still gives it for a moment after the song
+    /// changed.
+    previous_cover: Option<Arc<Cover>>,
 }
 
 impl Worker {
@@ -456,6 +459,7 @@ impl Worker {
             cover_read: false,
             cover: None,
             cover_schedule: Vec::new(),
+            previous_cover: None,
         }
     }
 
@@ -933,7 +937,10 @@ impl Worker {
         if self.cover_key.as_deref() != Some(key) {
             self.cover_key = Some(key.to_string());
             self.cover_read = false;
-            self.cover_schedule = vec![now, now + Duration::from_millis(1500), now + Duration::from_millis(4500)];
+            self.cover_schedule = COVER_READS.iter().map(|&ms| now + Duration::from_millis(ms)).collect();
+            if self.cover.is_some() {
+                self.previous_cover = self.cover.clone();
+            }
         }
         match self.cover_schedule.first() {
             Some(&at) if at <= now => {
@@ -942,6 +949,13 @@ impl Worker {
             _ => return,
         }
         let bytes = properties.map(read_artwork).unwrap_or_default();
+        if held_back(&bytes, self.previous_cover.as_deref(), !self.cover_schedule.is_empty()) {
+            // Not the old song's artwork on the new one: nothing until the right one comes.
+            if !self.cover_read {
+                self.cover = None;
+            }
+            return;
+        }
         if self.cover_read {
             // Keep artwork already shown if a later read comes back empty or the same.
             let same = self.cover.as_ref().is_some_and(|cover| cover.bytes == bytes);
@@ -993,9 +1007,10 @@ impl Worker {
     }
 
     fn command(&mut self, command: MediaCommand) {
-        if command == MediaCommand::CycleSession {
-            self.switch_session();
-            return;
+        match command {
+            MediaCommand::ListSessions => return self.list_sessions(),
+            MediaCommand::ShowSession(key) => return self.show_session(key),
+            _ => {}
         }
         let Some(session) = self.selected.clone() else { return };
         // A player turning a command down isn't an error worth showing; the next read shows
@@ -1019,7 +1034,7 @@ impl Worker {
                 let ticks = ((position_ms.max(0.0) + self.shown_start_ms) * 10_000.0).round() as i64;
                 let _ = wait(session.TryChangePlaybackPositionAsync(ticks), 3000);
             }
-            MediaCommand::CycleSession => {}
+            MediaCommand::ListSessions | MediaCommand::ShowSession(_) => {}
             MediaCommand::Shuffle(on) => {
                 let _ = wait(session.TryChangeShuffleActiveAsync(on), 3000);
             }
@@ -1034,27 +1049,53 @@ impl Worker {
         }
     }
 
-    /// Shows the next session (by hand). Goes session by session, so two tabs of one browser
-    /// can be picked too.
-    fn switch_session(&mut self) {
-        let Some(manager) = self.connection.as_ref().map(|c| c.manager.clone()) else { return };
-        let Ok(list) = self.allowed_sessions(&manager) else { return };
-        if list.len() < 2 {
-            return;
-        }
-        let titles: Vec<String> = list.iter().map(|entry| title_of(&entry.session)).collect();
-        let shown_id = self.shown_id.clone().unwrap_or_default();
-        let index = (0..list.len())
-            .find(|&i| list[i].app == shown_id && titles[i] == self.shown_title)
-            .or_else(|| (0..list.len()).find(|&i| list[i].app == shown_id));
-        let next = index.map_or(0, |i| (i + 1) % list.len());
-        let entry = &list[next];
+    /// Shows this session (by hand).
+    fn show_entry(&mut self, entry: &Entry, title: String) {
         self.shown_id = Some(entry.app.clone());
         self.shown_session = Some(entry.session.clone());
-        self.shown_title = titles[next].clone();
+        self.shown_title = title;
         self.pinned_id = Some(entry.app.clone());
         self.pinned_at = Some(Instant::now());
     }
+
+    /// Tells the UI which players have a session, and what each plays.
+    fn list_sessions(&mut self) {
+        let Some(manager) = self.connection.as_ref().map(|c| c.manager.clone()) else { return };
+        let Ok(list) = self.allowed_sessions(&manager) else { return };
+        let shown = self.shown_session.as_ref().map(identity);
+        let choices = list
+            .iter()
+            .map(|entry| SessionChoice {
+                key: entry.id as u64,
+                name: self.players.classify(&entry.app).0,
+                title: title_of(&entry.session),
+                playing: entry.status == PLAYING,
+                shown: shown == Some(entry.id),
+            })
+            .collect();
+        lock(&self.shared).sessions = choices;
+        (self.repaint)();
+    }
+
+    /// Shows the session picked from that list, if it's still there.
+    fn show_session(&mut self, key: u64) {
+        let Some(manager) = self.connection.as_ref().map(|c| c.manager.clone()) else { return };
+        let Ok(list) = self.allowed_sessions(&manager) else { return };
+        if let Some(entry) = list.iter().find(|entry| entry.id as u64 == key) {
+            self.show_entry(entry, title_of(&entry.session));
+        }
+        self.list_sessions();
+    }
+}
+
+/// When the artwork is read after the song changed, in ms: often at first, as a browser can take a
+/// moment to give the new one.
+const COVER_READS: [u64; 7] = [0, 400, 1000, 2000, 3500, 6000, 10_000];
+
+/// Whether this artwork is the song before's, given while the new one isn't there yet. On the
+/// last read it's taken: two songs of one album have the same.
+fn held_back(bytes: &[u8], previous: Option<&Cover>, more_reads: bool) -> bool {
+    more_reads && !bytes.is_empty() && previous.is_some_and(|cover| cover.bytes == bytes)
 }
 
 /// Windows' repeat mode as the overlay's; None for a value this version doesn't know.
@@ -1089,6 +1130,19 @@ fn visibly_different(old: &Track, new: &Track) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_song_befores_cover_isnt_kept_for_the_new_one() {
+        let old = Cover { key: "old".into(), bytes: vec![1, 2, 3] };
+        // Still the old artwork, with more reads to come: wait for the new one.
+        assert!(held_back(&[1, 2, 3], Some(&old), true));
+        // The new one, or nothing yet: taken as it is.
+        assert!(!held_back(&[4, 5], Some(&old), true));
+        assert!(!held_back(&[], Some(&old), true));
+        // On the last read the same artwork is taken: one album, one cover.
+        assert!(!held_back(&[1, 2, 3], Some(&old), false));
+        assert!(!held_back(&[1, 2, 3], None, true));
+    }
+
     use super::*;
 
     #[test]

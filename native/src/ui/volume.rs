@@ -118,11 +118,7 @@ impl App {
         }
         let boost = ((target * 100.0).round() / 100.0).max(1.0);
         if (boost - self.boost_of(app)).abs() > 1e-4 {
-            if boost > 1.0 {
-                self.settings.boosts.insert(app.to_owned(), boost);
-            } else {
-                self.settings.boosts.remove(app);
-            }
+            self.settings.set_boost(app, boost);
             self.settings_changed();
         }
     }

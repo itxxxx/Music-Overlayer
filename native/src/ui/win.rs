@@ -179,6 +179,21 @@ impl Window {
         }
     }
 
+    /// Another place and size at once, in physical pixels.
+    pub fn reshape(self, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd(), None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Takes the whole window off the screen, or puts it back, without hiding it: for the moment
+    /// it has another size but still shows its last picture.
+    pub fn veil(self, veiled: bool) {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd(), COLORREF(0), if veiled { 0 } else { 255 }, LWA_ALPHA);
+        }
+    }
+
     pub fn show(self, visible: bool) {
         unsafe {
             let _ = ShowWindow(self.hwnd(), if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -194,6 +209,12 @@ impl Window {
         let dpi = unsafe { GetDpiForWindow(self.hwnd()) };
         if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
+}
+
+/// Waits until Windows has put its next picture on the screen (at once, if it can't tell).
+pub fn wait_for_screen() {
+    // SAFETY: takes nothing and touches nothing.
+    let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
 }
 
 /// Where the mouse cursor is on screen, in physical pixels.
@@ -255,6 +276,11 @@ pub struct HitState {
     pub menu: Option<Rect>,
     /// There was a click outside the menu, in any app, or Escape: it should close.
     pub dismissed: Option<Dismissed>,
+    /// The big view is open: Escape over it closes it (the window never has the keyboard).
+    pub wants_escape: bool,
+    pub escaped: bool,
+    /// Escape was down at the last look, or wasn't asked about.
+    escape_down: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -271,7 +297,7 @@ fn frame_styles() -> u32 {
 }
 
 /// Whether any mouse button is physically down right now.
-fn any_button_down() -> bool {
+pub fn any_button_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
     // SAFETY: plain queries of the keyboard state; the high bit means "down".
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|&key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
@@ -292,6 +318,13 @@ pub fn clicked_lately() -> Option<Dismissed> {
     found
 }
 
+/// Whether Escape is down, or went down since the last call.
+fn escape_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    // SAFETY: a plain query.
+    unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) != 0 }
+}
+
 /// Watches the cursor on its own thread: over a drawn part the window takes the mouse, anywhere
 /// else clicks go to the apps below. Waking the UI only when that changes keeps a resting overlay
 /// from redrawing at all.
@@ -309,12 +342,12 @@ pub fn watch_cursor(window: Window, hits: SharedHits, repaint: impl Fn() + Send 
 fn check(window: Window, hits: &SharedHits, repaint: &impl Fn()) -> Duration {
     // Copied out first: changing the window's style waits for the UI thread to handle the
     // messages it sends, and the UI thread may be waiting for this lock.
-    let (rects, holding, was_interactive, was_over, menu) = {
+    let (rects, holding, was_interactive, was_over, menu, wants_escape, escape_was_down) = {
         let state = hits.lock().unwrap_or_else(|e| e.into_inner());
         if !state.visible {
             return POLL_HIDDEN;
         }
-        (state.rects.clone(), state.holding, state.interactive, state.over, state.menu)
+        (state.rects.clone(), state.holding, state.interactive, state.over, state.menu, state.wants_escape, state.escape_down)
     };
     let rect = window.rect();
     let point = cursor() - pos2(rect.left as f32, rect.top as f32);
@@ -328,6 +361,11 @@ fn check(window: Window, hits: &SharedHits, repaint: &impl Fn()) -> Duration {
     let holding = holding && any_button_down();
     let interactive = over.is_some() || (holding && was_interactive);
     let dismissed = menu.and_then(|menu| clicked_lately().filter(|_| !menu.contains(point)));
+    // Only over the overlay, and not while the menu or a name being typed takes it. The first look
+    // doesn't count: the press may be from before.
+    let asks = wants_escape && over.is_some() && menu.is_none() && !TYPING.load(Ordering::Relaxed);
+    let escape_down = !asks || escape_down();
+    let escaped = escape_down && !escape_was_down;
     // Also puts the styles back if winit rewrote them (it does when it shows the window).
     window.apply_style(!interactive);
     {
@@ -335,8 +373,10 @@ fn check(window: Window, hits: &SharedHits, repaint: &impl Fn()) -> Duration {
         state.interactive = interactive;
         state.over = over;
         state.dismissed = state.dismissed.or(dismissed);
+        state.escaped |= escaped && asks;
+        state.escape_down = escape_down;
     }
-    if interactive != was_interactive || over != was_over || dismissed.is_some() {
+    if interactive != was_interactive || over != was_over || dismissed.is_some() || (escaped && asks) {
         repaint();
     }
     if near || interactive || menu.is_some() { POLL_NEAR } else { POLL_FAR }

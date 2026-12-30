@@ -1,22 +1,26 @@
 //! The per-app volume Windows keeps for each app (the volume mixer), on every output device.
 //! Ported from AudioApps in resources/media-native.cs: sessions are matched to a media
 //! session's app id by process name, and every process of the app counts (browsers have many).
+//! Apps picked by the user are named by their process ("opera.exe"): those match only that
+//! process (see Sessions::by_exe).
 //! Needs COM on the calling thread; the COM objects never leave it.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
+    AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
     ISimpleAudioVolume, eRender,
 };
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::{GUID, Interface, PWSTR};
+use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
+use super::controller::Sound;
 use super::devices::{enumerator, take_pwstr};
 
 /// Re-read the sessions this often at most, normally.
@@ -71,6 +75,39 @@ const COMMON_PARTS: &[&str] = &[
 
 /// Firefox and its forks use a hash of their install folder as their app id.
 const MOZILLA_PROCESSES: &[&str] = &["firefox", "librewolf", "waterfox", "floorp", "zen", "mullvadbrowser", "palemoon", "seamonkey"];
+
+/// Processes that are never equalized: Windows' own (the shell, the audio engine, system sounds)
+/// and the overlay itself, whose sound is the equalized copy.
+const NEVER: &[&str] = &[
+    "audiodg", "svchost", "system", "explorer", "applicationframehost", "textinputhost", "shellexperiencehost",
+    "startmenuexperiencehost", "searchhost", "searchapp", "searchui", "lockapp", "dwm", "sihost", "ctfmon", "rundll32",
+    "conhost", "systemsettings", "taskmgr", "werfault",
+];
+
+/// "opera.exe" -> "opera".
+pub fn stem(id: &str) -> &str {
+    id.strip_suffix(".exe").unwrap_or(id)
+}
+
+/// A process name as `EqSettings::apps` holds them ("opera.exe"), not a media session's app id.
+pub fn is_exe_id(id: &str) -> bool {
+    id.len() > 4 && id.ends_with(".exe") && !id.contains(['\\', '/', '!']) && !id.chars().any(char::is_uppercase)
+}
+
+/// Whether an app (a process name) may go on the cable.
+pub fn equalizable(id: &str) -> bool {
+    let name = stem(id);
+    if name.is_empty() || NEVER.contains(&name) {
+        return false;
+    }
+    // The overlay itself, under any name it was given, and VB-Audio's own tools.
+    let own = std::env::current_exe().ok().and_then(|path| path.file_name().map(|f| f.to_string_lossy().to_lowercase()));
+    if own.as_deref() == Some(id) {
+        return false;
+    }
+    let compact = letters(name);
+    !["musicoverlayer", "vbcable", "vbaudio"].iter().any(|part| compact.starts_with(part))
+}
 
 fn letters(value: &str) -> String {
     value.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
@@ -150,7 +187,7 @@ pub fn match_processes(app_id: &str, processes: &[String]) -> Vec<String> {
 /// Every running process of the app, found by name from Windows' process list rather than from
 /// its audio sessions: a route must be undone even for a process that has no session right now
 /// (a browser restarts its audio process at times, and the old list loses track of it).
-pub fn all_process_ids(app_id: &str) -> Vec<u32> {
+pub fn all_process_ids(app_id: &str, exact: bool) -> Vec<u32> {
     let mut pids = vec![0u32; 4096];
     let mut used = 0u32;
     // SAFETY: the buffer is as big as stated; `used` gets the bytes written.
@@ -159,19 +196,21 @@ pub fn all_process_ids(app_id: &str) -> Vec<u32> {
         return Vec::new();
     }
     pids.truncate(used as usize / 4);
-    let named: Vec<(u32, String)> = pids.into_iter().filter(|&pid| pid != 0).filter_map(|pid| process_name(pid).map(|name| (pid, name))).collect();
+    let named: Vec<(u32, String)> =
+        pids.into_iter().filter(|&pid| pid != 0).filter_map(|pid| process_name(pid).map(|(name, _)| (pid, name))).collect();
     let mut names: Vec<String> = Vec::new();
     for (_, name) in &named {
         if !names.contains(name) {
             names.push(name.clone());
         }
     }
-    let matched = match_processes(app_id, &names);
+    let matched = if exact { vec![stem(app_id).to_string()] } else { match_processes(app_id, &names) };
     named.into_iter().filter(|(_, name)| matched.contains(name)).map(|(pid, _)| pid).collect()
 }
 
-/// A process's file name without ".exe", lower case, as .NET's Process.ProcessName gives it.
-fn process_name(pid: u32) -> Option<String> {
+/// A process's file name without ".exe", lower case, as .NET's Process.ProcessName gives it, and
+/// its whole path.
+pub fn process_name(pid: u32) -> Option<(String, String)> {
     // SAFETY: the handle is opened and closed here; the buffer outlives the call.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -183,7 +222,7 @@ fn process_name(pid: u32) -> Option<String> {
         let path = String::from_utf16_lossy(&buffer[..length as usize]);
         let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_lowercase();
         let name = file.strip_suffix(".exe").unwrap_or(&file).to_string();
-        (!name.is_empty()).then_some(name)
+        (!name.is_empty()).then_some((name, path))
     }
 }
 
@@ -211,6 +250,39 @@ impl Session {
         // SAFETY: as above.
         unsafe { self.control.GetState() }.is_ok_and(|state| state == AudioSessionStateActive)
     }
+
+    fn muted(&self) -> Option<bool> {
+        // SAFETY: as above.
+        self.volume.as_ref().and_then(|v| unsafe { v.GetMute() }.ok()).map(|b| b.as_bool())
+    }
+
+    fn set_muted(&self, muted: bool) -> bool {
+        // SAFETY: as above; OWN_CHANGES outlives the call.
+        self.volume.as_ref().is_some_and(|v| unsafe { v.SetMute(muted, &OWN_CHANGES) }.is_ok())
+    }
+
+    /// The loudest sample it played lately, 0..=1.
+    fn peak(&self) -> f32 {
+        // SAFETY: as above.
+        self.control.cast::<IAudioMeterInformation>().ok().and_then(|meter| unsafe { meter.GetPeakValue() }.ok()).unwrap_or(0.0)
+    }
+}
+
+/// An app in the mixer, for the list of apps that can be equalized.
+#[derive(Clone, Debug)]
+pub struct MixerApp {
+    /// "opera.exe".
+    pub id: String,
+    pub path: String,
+    pub pid: u32,
+    pub sound: Sound,
+    /// The loudest of its sessions' peaks.
+    pub peak: f32,
+}
+
+/// A process name ("opera") as an app id ("opera.exe"). stem() takes it back.
+fn id_of(process: &str) -> String {
+    format!("{process}.exe")
 }
 
 fn same_device(a: &str, b: &str) -> bool {
@@ -241,7 +313,11 @@ pub struct SessionInfo {
 #[derive(Default)]
 pub struct Sessions {
     list: Vec<Session>,
-    names: HashMap<u32, String>,
+    /// Process id -> name and path.
+    names: HashMap<u32, (String, String)>,
+    /// App ids that are process names picked by the user (or listed for it): they match only
+    /// that process. "msedgewebview2.exe" must not reach Edge, "code - insiders.exe" not VS Code.
+    exact: HashSet<String>,
     refreshed_at: Option<Instant>,
     fast_until: Option<Instant>,
     pub last_error: Option<String>,
@@ -262,35 +338,81 @@ impl Sessions {
     }
 
     fn read(&mut self, alive: &mut HashSet<u32>) -> windows::core::Result<()> {
-        // SAFETY: COM calls on interfaces held here; a failing device or session is skipped.
+        // SAFETY: COM calls on interfaces held here; a failing device is skipped.
         unsafe {
             let devices = enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
             for index in 0..devices.GetCount()? {
                 let Ok(device) = devices.Item(index) else { continue };
-                let device_id = device.GetId().map(take_pwstr).unwrap_or_default();
-                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
-                let Ok(list) = manager.GetSessionEnumerator() else { continue };
-                let Ok(count) = list.GetCount() else { continue };
-                for i in 0..count {
-                    let Ok(control) = list.GetSession(i).and_then(|c| c.cast::<IAudioSessionControl2>()) else { continue };
-                    let keep = control.GetState().is_ok_and(|state| state != AudioSessionStateExpired);
-                    let pid = if keep { control.GetProcessId().unwrap_or(0) } else { 0 };
-                    if pid == 0 {
-                        continue;
-                    }
-                    let name = match self.names.get(&pid) {
-                        Some(name) => Some(name.clone()),
-                        None => process_name(pid),
-                    };
-                    let Some(name) = name else { continue };
-                    self.names.insert(pid, name.clone());
-                    alive.insert(pid);
-                    let volume = control.cast::<ISimpleAudioVolume>().ok();
-                    self.list.push(Session { pid, process: name, device_id: device_id.clone(), control, volume });
-                }
+                self.read_device(&device, alive);
             }
         }
         Ok(())
+    }
+
+    fn read_device(&mut self, device: &IMMDevice, alive: &mut HashSet<u32>) {
+        // SAFETY: COM calls on interfaces held here; a failing session is skipped.
+        unsafe {
+            let device_id = device.GetId().map(take_pwstr).unwrap_or_default();
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+            let Ok(list) = manager.GetSessionEnumerator() else { return };
+            let Ok(count) = list.GetCount() else { return };
+            for i in 0..count {
+                let Ok(control) = list.GetSession(i).and_then(|c| c.cast::<IAudioSessionControl2>()) else { continue };
+                let keep = control.GetState().is_ok_and(|state| state != AudioSessionStateExpired);
+                // System sounds are nobody's to equalize (S_OK means it is that session).
+                let system = control.IsSystemSoundsSession().0 == 0;
+                let pid = if keep && !system { control.GetProcessId().unwrap_or(0) } else { 0 };
+                if pid == 0 || pid == std::process::id() {
+                    continue;
+                }
+                let name = match self.names.get(&pid) {
+                    Some(name) => Some(name.clone()),
+                    None => process_name(pid),
+                };
+                let Some(name) = name else { continue };
+                self.names.insert(pid, name.clone());
+                alive.insert(pid);
+                let volume = control.cast::<ISimpleAudioVolume>().ok();
+                self.list.push(Session { pid, process: name.0, device_id: device_id.clone(), control, volume });
+            }
+        }
+    }
+
+    /// Re-reads only the sessions on one output device: quick, for the cable while an app joins.
+    fn refresh_device(&mut self, device_id: &str) {
+        // SAFETY: a COM call with an id string that outlives it.
+        let device = enumerator().and_then(|e| unsafe { e.GetDevice(&HSTRING::from(device_id)) });
+        let Ok(device) = device else {
+            self.refresh();
+            return;
+        };
+        self.list.retain(|s| !same_device(&s.device_id, device_id));
+        let mut alive = HashSet::new();
+        self.read_device(&device, &mut alive);
+    }
+
+    /// Apps whose id is a process name, matched to that process only.
+    pub fn by_exe(&mut self, ids: &[String]) {
+        self.exact.extend(ids.iter().filter(|id| is_exe_id(id)).cloned());
+    }
+
+    pub fn is_exact(&self, app_id: &str) -> bool {
+        self.exact.contains(app_id)
+    }
+
+    /// Where a process of the app runs from, and its id, if it has a session.
+    pub fn path_of(&self, app_id: &str) -> Option<(String, u32)> {
+        let session = self.matching(app_id).into_iter().next()?;
+        self.names.get(&session.pid).map(|(_, path)| (path.clone(), session.pid))
+    }
+
+    /// Re-reads the sessions if the last read is older than `age`.
+    pub fn refresh_if_older(&mut self, age: Duration) {
+        let fast = self.fast_until.is_some_and(|until| Instant::now() < until);
+        let age = if fast { age.min(REFRESH_FAST) } else { age };
+        if self.refreshed_at.is_none_or(|at| at.elapsed() > age) {
+            self.refresh();
+        }
     }
 
     fn refresh_if_stale(&mut self) {
@@ -310,6 +432,10 @@ impl Sessions {
     }
 
     fn matching(&self, app_id: &str) -> Vec<&Session> {
+        if self.exact.contains(app_id) {
+            let name = stem(app_id);
+            return self.list.iter().filter(|s| s.process == name).collect();
+        }
         let mut processes: Vec<String> = Vec::new();
         for session in &self.list {
             if !processes.contains(&session.process) {
@@ -418,8 +544,75 @@ impl Sessions {
             return 0;
         }
         let level = level.clamp(0.0, 1.0);
-        self.refresh();
+        self.refresh_device(device_id);
         self.matching(app_id).iter().filter(|s| same_device(&s.device_id, device_id) && s.set_level(level)).count()
+    }
+
+    /// Mutes or unmutes the app only in its sessions on one output device.
+    pub fn set_muted_on(&mut self, app_id: &str, muted: bool, device_id: &str) {
+        if device_id.is_empty() {
+            return;
+        }
+        self.refresh_device(device_id);
+        for session in self.matching(app_id).iter().filter(|s| same_device(&s.device_id, device_id)) {
+            session.set_muted(muted);
+        }
+    }
+
+    /// Whether the app plays on that device right now.
+    pub fn sounding_on(&mut self, app_id: &str, device_id: &str) -> bool {
+        if device_id.is_empty() {
+            return false;
+        }
+        self.refresh_device(device_id);
+        self.matching(app_id).iter().any(|s| same_device(&s.device_id, device_id) && s.active())
+    }
+
+    /// Sets the app's level and mute (None: left as it is) everywhere but on one device. How many
+    /// sessions it found there.
+    pub fn set_elsewhere(&mut self, app_id: &str, level: Option<f32>, muted: Option<bool>, device_id: &str) -> usize {
+        self.refresh();
+        let mut found = 0;
+        for session in self.matching(app_id).iter().filter(|s| !same_device(&s.device_id, device_id) && s.volume.is_some()) {
+            found += 1;
+            if let Some(level) = level {
+                session.set_level(level.clamp(0.0, 1.0));
+            }
+            if let Some(muted) = muted {
+                session.set_muted(muted);
+            }
+        }
+        found
+    }
+
+    /// A picked app's sound: on the cable and elsewhere, each from its loudest playing session.
+    /// Reads the list as it is (see refresh_if_older).
+    pub fn sound_of(&self, app_id: &str, cable: &str) -> Sound {
+        sound_from(&self.matching(app_id), cable)
+    }
+
+    /// Every app in the mixer, one entry per process name.
+    pub fn apps(&self, cable: &str) -> Vec<MixerApp> {
+        let mut by_name: Vec<(String, Vec<&Session>)> = Vec::new();
+        for session in &self.list {
+            match by_name.iter_mut().find(|(name, _)| *name == session.process) {
+                Some((_, list)) => list.push(session),
+                None => by_name.push((session.process.clone(), vec![session])),
+            }
+        }
+        by_name
+            .into_iter()
+            .map(|(name, list)| {
+                let first = list[0];
+                MixerApp {
+                    id: id_of(&name),
+                    path: self.names.get(&first.pid).map(|(_, path)| path.clone()).unwrap_or_default(),
+                    pid: first.pid,
+                    sound: sound_from(&list, cable),
+                    peak: list.iter().filter(|s| s.active()).map(|s| s.peak()).fold(0.0, f32::max),
+                }
+            })
+            .collect()
     }
 
     /// Gives back a player the overlay turned down: its sessions on `device_id` (VB-CABLE) go to
@@ -456,11 +649,40 @@ impl Sessions {
                 device_id: s.device_id.clone(),
                 active: s.active(),
                 level: s.level(),
-                // SAFETY: a COM call on an interface the session holds.
-                muted: s.volume.as_ref().and_then(|v| unsafe { v.GetMute() }.ok()).map(|b| b.as_bool()),
+                muted: s.muted(),
             })
             .collect()
     }
+}
+
+/// One app's sound from its sessions: on `cable` and elsewhere, each the loudest that plays (or
+/// the first when none does).
+fn sound_from(sessions: &[&Session], cable: &str) -> Sound {
+    let mut sound = Sound::default();
+    let mut best: [Option<(f32, bool)>; 2] = [None, None];
+    for session in sessions {
+        let Some(level) = session.level() else { continue };
+        let active = session.active();
+        sound.playing |= active;
+        let on_cable = same_device(&session.device_id, cable);
+        let slot = &mut best[usize::from(on_cable)];
+        let better = match slot {
+            None => true,
+            Some((most, was_active)) => active && (!*was_active || level > *most),
+        };
+        if better {
+            *slot = Some((level, active));
+            let muted = session.muted();
+            if on_cable {
+                sound.cable = Some(level.clamp(0.0, 1.0));
+                sound.cable_muted = muted;
+            } else {
+                sound.level = Some(level.clamp(0.0, 1.0));
+                sound.muted = muted;
+            }
+        }
+    }
+    sound
 }
 
 #[cfg(test)]
@@ -489,6 +711,17 @@ mod tests {
         assert!(match_processes("", &running).is_empty());
         assert!(match_processes("Unknown.Thing", &running).is_empty());
     }
+
+    #[test]
+    fn process_names_as_ids() {
+        assert!(is_exe_id("opera.exe") && is_exe_id("msedgewebview2.exe"));
+        assert!(!is_exe_id("Spotify.exe") && !is_exe_id("Opera.Browser.Stable") && !is_exe_id(r"c:\apps\opera.exe") && !is_exe_id(".exe"));
+        assert_eq!(stem("discord.exe"), "discord");
+        assert!(equalizable("discord.exe") && equalizable("opera.exe"));
+        for never in ["explorer.exe", "audiodg.exe", "applicationframehost.exe", "textinputhost.exe", "music-overlayer-native.exe", "vbcable_controlpanel.exe"] {
+            assert!(!equalizable(never), "{never}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -497,7 +730,7 @@ mod by_name {
     #[test]
     #[ignore]
     fn all_process_ids_finds_a_browser() {
-        let pids = super::all_process_ids("opera.exe");
+        let pids = super::all_process_ids("opera.exe", false);
         println!("opera.exe processes: {}", pids.len());
         assert!(!pids.is_empty(), "is Opera running?");
     }

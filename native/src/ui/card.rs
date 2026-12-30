@@ -4,14 +4,14 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{Align, CornerRadius, Galley, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use eframe::egui::{Align, Color32, CornerRadius, Galley, Id, Painter, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use super::fonts::Weight;
 use super::line::{self, Variant};
 use super::paint::{self, Fade, Fx, Icon, Style, black, white};
 use super::bars::{self, Look};
 use super::{APP_AUTHOR, APP_AUTHOR_URL, APP_NAME, App, LyricShown, View, anim, win};
-use crate::model::{MediaCommand, RepeatMode};
+use crate::model::{Folded, MediaCommand, RepeatMode};
 
 /// A clicked shuffle or repeat shows this long before the player has to confirm it.
 const SETTING_HOLD: f64 = 2.5;
@@ -116,14 +116,24 @@ impl App {
         // Artwork, its bottom shade, the player's name and the lyrics switch.
         let cover = at(layout.cover);
         self.draw_cover(p, cover, 18.0, 40.0);
+        // The artwork is dark to write on, whatever the surface is.
+        let over_cover = paint::ink(0.0);
         if !empty {
             let shade = Rect::from_min_max(pos2(cover.left(), cover.bottom() - cover.height() * 0.62), cover.max);
             paint::image(p, shade, CornerRadius { nw: 0, ne: 0, sw: 18, se: 18 }, self.gradients.cover.id(), paint::FULL_UV, white(1.0));
-            // 26 bars over the artwork's lower half (inset-x-3 bottom-2.5 h-[48%]).
-            let h = cover.height() * 0.48;
-            let area = Rect::from_min_max(pos2(cover.left() + 12.0, cover.bottom() - 10.0 - h), pos2(cover.right() - 12.0, cover.bottom() - 10.0));
-            let look = Look { count: bars::CARD, floor: 0.05, gap: 3.0, bar_width: None, round: false, radius_top: 3.0, radius_bottom: 1.5, color: white(0.8) };
-            self.card_bars.paint(p, area, &look, 1.0);
+            if self.settings.new_visualizer {
+                self.draw_cover_visualizer(p, cover, 18.0);
+            } else {
+                // 26 bars over the artwork's lower half (inset-x-3 bottom-2.5 h-[48%]).
+                let h = cover.height() * 0.48;
+                let area = Rect::from_min_max(pos2(cover.left() + 12.0, cover.bottom() - 10.0 - h), pos2(cover.right() - 12.0, cover.bottom() - 10.0));
+                let look = Look { count: bars::CARD, floor: 0.05, gap: 3.0, bar_width: None, round: false, radius_top: 3.0, radius_bottom: 1.5, color: white(0.8) };
+                self.card_bars.paint(p, area, &look, 1.0);
+            }
+        }
+        let mut player_chip = None;
+        if !self.expanded {
+            self.player_list = false;
         }
         if let Some(track) = &track
             && !track.app_name.is_empty()
@@ -136,20 +146,29 @@ impl App {
             p.rect_filled(chip, 14.0, black(if button.hovered { 0.6 } else { 0.45 }));
             paint::text(p, &name, pos2(chip.left() + 10.0, chip.center().y - name.size().y / 2.0), white(0.9), Fx::default());
             if several {
-                paint::icon(p, Icon::ArrowLeftRight, pos2(chip.right() - 16.0, chip.center().y), 12.0, white(0.9 * 0.75), 2.6);
+                let icon = if self.player_list { Icon::ChevronUp } else { Icon::ChevronDown };
+                paint::icon(p, icon, pos2(chip.right() - 16.0, chip.center().y), 13.0, white(0.9 * 0.75), 2.6);
             }
             if button.clicked {
-                self.source.send(MediaCommand::CycleSession);
+                // The list is asked for as it opens: reading every player all the time would cost.
+                self.player_list = !self.player_list;
+                if self.player_list {
+                    self.source.send(MediaCommand::ListSessions);
+                }
             }
+            player_chip = several.then_some((chip, cover));
         }
-        let eq_button = Rect::from_min_size(pos2(cover.right() - 42.0, cover.top() + 10.0), vec2(32.0, 32.0));
+        if player_chip.is_none() {
+            self.player_list = false;
+        }
+        let eq_button = Rect::from_min_size(pos2(cover.right() - 80.0, cover.top() + 10.0), vec2(32.0, 32.0));
         let button = self.button(ui, "eq-open", eq_button, true, interactive);
         p.circle_filled(eq_button.center(), 16.0, black(if button.hovered { 0.6 } else { 0.45 }));
         paint::icon(p, Icon::SlidersHorizontal, eq_button.center(), 16.0, white(0.9), 2.4);
         if button.clicked {
             self.view = View::Eq;
         }
-        let toggle = Rect::from_min_size(pos2(cover.right() - 48.0 - 32.0, cover.top() + 10.0), vec2(32.0, 32.0));
+        let toggle = Rect::from_min_size(pos2(cover.right() - 118.0, cover.top() + 10.0), vec2(32.0, 32.0));
         let button = self.button(ui, "lyrics-toggle", toggle, true, interactive);
         let on = self.settings.lyrics;
         let (fill, ink) = if on { (palette.tint, palette.tint_ink) } else { (black(if button.hovered { 0.6 } else { 0.45 }), white(0.9)) };
@@ -159,6 +178,19 @@ impl App {
             self.settings.lyrics = !on;
             self.settings_changed();
         }
+        let minimize = Rect::from_min_size(pos2(cover.right() - 42.0, cover.top() + 10.0), vec2(32.0, 32.0));
+        let button = self.button(ui, "minimize", minimize, true, interactive);
+        p.circle_filled(minimize.center(), 16.0, black(if button.hovered { 0.6 } else { 0.45 }));
+        paint::icon(p, Icon::Minus, minimize.center(), 16.0, white(0.9), 2.4);
+        if button.clicked {
+            // Straight into the logo, also from the pill's card.
+            if self.settings.folded != Folded::Logo {
+                self.set_folded(Folded::Logo);
+            }
+            self.close();
+        }
+
+        drop(over_cover);
 
         // The line being sung, right under the artwork.
         if let (Some(shown), Some(rect)) = (&shown, layout.line) {
@@ -200,7 +232,7 @@ impl App {
         if let Some((rect, galley)) = &layout.notice {
             let rect = at(*rect);
             let amber = eframe::egui::Color32::from_rgb(0xfd, 0xe6, 0x8a);
-            paint::text(p, galley, pos2(rect.center().x, rect.top()), paint::with_alpha(amber, 0.9), Fx::default());
+            paint::text(p, galley, pos2(rect.center().x, rect.top()), paint::with_alpha(paint::readable(amber), 0.9), Fx::default());
         }
 
         self.draw_timeline(ui, p, at(layout.slider), at(layout.times), interactive);
@@ -209,6 +241,64 @@ impl App {
             self.draw_volume(ui, p, at(volume), interactive);
         }
         self.draw_credit(ui, p, at(layout.credit), interactive);
+        // Last, so it's over everything else and takes the clicks first.
+        if let (true, Some((chip, cover))) = (self.player_list, player_chip) {
+            self.draw_player_list(ui, p, chip, cover, interactive);
+        }
+    }
+
+    /// The players to pick from, below their chip, over the artwork.
+    fn draw_player_list(&mut self, ui: &Ui, p: &Painter, chip: Rect, cover: Rect, interactive: bool) {
+        const ROW_H: f32 = 40.0;
+        const PAD: f32 = 4.0;
+        let sessions = self.snapshot.sessions.clone();
+        let room = ((cover.bottom() - 10.0 - chip.bottom() - 6.0 - 2.0 * PAD) / ROW_H).floor().max(1.0) as usize;
+        let shown = sessions.len().clamp(1, room);
+        let width = chip.width().max(220.0).min(cover.width() - 20.0);
+        let panel = Rect::from_min_size(chip.left_bottom() + vec2(0.0, 6.0), vec2(width, shown as f32 * ROW_H + 2.0 * PAD));
+        self.no_drag.push(panel);
+        p.add(Shadow { offset: [0, 6], blur: 18, spread: 0, color: black(0.45) }.as_shape(panel, 14.0));
+        p.rect_filled(panel, 14.0, Color32::from_rgb(20, 18, 26).gamma_multiply(0.94));
+        p.rect_stroke(panel, 14.0, Stroke::new(1.0, white(0.08)), StrokeKind::Inside);
+        if sessions.is_empty() {
+            let text = paint::line(p, "Looking for players…", Style::new(12.0, Weight::Semibold, 16.0));
+            paint::text(p, &text, pos2(panel.left() + 14.0, panel.center().y - text.size().y / 2.0), white(0.6), Fx::default());
+        }
+        let tint = self.palette.tint;
+        for (index, session) in sessions.iter().take(shown).enumerate() {
+            let row = Rect::from_min_size(panel.min + vec2(PAD, PAD + index as f32 * ROW_H), vec2(width - 2.0 * PAD, ROW_H));
+            let button = self.button(ui, &format!("player-row {}", session.key), row, true, interactive);
+            if session.shown {
+                p.rect_filled(row, 10.0, paint::with_alpha(tint, 0.22));
+            } else if button.hovered {
+                p.rect_filled(row, 10.0, white(0.08));
+            }
+            let text_w = row.width() - 46.0;
+            let name = paint::truncated(p, &session.name, Style::new(12.5, Weight::Bold, 16.0), text_w, Align::LEFT);
+            let title = if session.title.is_empty() { "Nothing playing" } else { session.title.as_str() };
+            let what = paint::truncated(p, title, Style::new(11.0, Weight::Medium, 14.0), text_w, Align::LEFT);
+            paint::text(p, &name, pos2(row.left() + 12.0, row.top() + 4.0), white(0.95), Fx::default());
+            paint::text(p, &what, pos2(row.left() + 12.0, row.top() + 21.0), white(0.55), Fx::default());
+            let side = pos2(row.right() - 18.0, row.center().y);
+            if session.shown {
+                paint::icon(p, Icon::Check, side, 14.0, tint, 2.6);
+            } else if session.playing {
+                p.circle_filled(side, 3.5, paint::with_alpha(tint, 0.9));
+            }
+            if button.clicked {
+                if !session.shown {
+                    self.source.send(MediaCommand::ShowSession(session.key));
+                }
+                self.player_list = false;
+            }
+        }
+        // A click anywhere else closes it.
+        let away = ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|at| !panel.contains(at) && !chip.contains(at)));
+        if away {
+            self.player_list = false;
+        }
+        // Once what the players play has been read, it's shown.
+        self.moving = true;
     }
 
     /// marquee-text.tsx: one line that slowly scrolls back and forth when it doesn't fit,
@@ -365,13 +455,9 @@ impl App {
     }
 
     fn draw_controls(&mut self, ui: &Ui, p: &Painter, rect: Rect, interactive: bool) {
-        let palette = self.palette;
         let track = self.track.clone();
-        let (can_prev, can_play, can_next, playing) =
-            track.as_ref().map_or((false, false, false, false), |t| (t.can_prev, t.can_play_pause, t.can_next, t.playing));
         let (can_shuffle, can_repeat) = track.as_ref().map_or((false, false), |t| (t.can_shuffle, t.can_repeat));
-        p.rect_filled(rect, 20.0, black(0.25));
-        p.rect_stroke(rect, 20.0, Stroke::new(1.0, white(0.06)), StrokeKind::Inside);
+        self.draw_panel(p, rect, 20.0);
         let cy = rect.center().y;
         // Players that can't shuffle or repeat don't get dead buttons: the three in the middle,
         // 24 apart. With either, five spread over the row (justify-between inside px-3).
@@ -388,18 +474,7 @@ impl App {
         let play = Rect::from_center_size(pos2(play_x, cy), vec2(46.0, 46.0));
         let next = Rect::from_center_size(pos2(next_x, cy), vec2(36.0, 36.0));
 
-        for (id, rect, enabled, icon, command) in
-            [("prev", prev, can_prev, Icon::SkipBack, MediaCommand::Previous), ("next", next, can_next, Icon::SkipForward, MediaCommand::Next)]
-        {
-            let button = self.button(ui, id, rect, enabled, interactive);
-            if button.hovered {
-                p.circle_filled(rect.center(), 18.0 * button.scale, white(0.15));
-            }
-            paint::icon(p, icon, rect.center(), 20.0 * button.scale, white(if enabled { 1.0 } else { 0.3 }), 2.2);
-            if button.clicked {
-                self.source.send(command);
-            }
-        }
+        self.draw_transport(ui, p, [prev, play, next], interactive);
 
         if can_shuffle {
             let shuffle = self.held_shuffle(track.as_ref().and_then(|t| t.shuffle));
@@ -428,19 +503,40 @@ impl App {
                 self.source.send(MediaCommand::Repeat(value));
             }
         }
+    }
+
+    /// Previous, play or pause, and next, each in its box.
+    pub(super) fn draw_transport(&mut self, ui: &Ui, p: &Painter, [prev, play, next]: [Rect; 3], interactive: bool) {
+        let palette = self.palette;
+        let (can_prev, can_play, can_next, playing) =
+            self.track.as_ref().map_or((false, false, false, false), |t| (t.can_prev, t.can_play_pause, t.can_next, t.playing));
+        for (id, rect, enabled, icon, command) in
+            [("prev", prev, can_prev, Icon::SkipBack, MediaCommand::Previous), ("next", next, can_next, Icon::SkipForward, MediaCommand::Next)]
+        {
+            let button = self.button(ui, id, rect, enabled, interactive);
+            let size = rect.width() * button.scale;
+            if button.hovered {
+                p.circle_filled(rect.center(), size / 2.0, white(0.15));
+            }
+            paint::icon(p, icon, rect.center(), size * 20.0 / 36.0, white(if enabled { 1.0 } else { 0.3 }), 2.2);
+            if button.clicked {
+                self.source.send(command);
+            }
+        }
 
         let button = self.button(ui, "play", play, can_play, interactive);
         let dim = if can_play { 1.0 } else { 0.4 };
-        let radius = 23.0 * button.scale;
+        let radius = play.width() / 2.0 * button.scale;
         let shadow = eframe::egui::Shadow { offset: [0, 6], blur: 16, spread: 0, color: black(0.4 * dim) };
         p.add(shadow.as_shape(Rect::from_center_size(play.center(), vec2(radius * 1.6, radius * 1.6)), radius));
         let fill = if button.hovered { palette.tint.lerp_to_gamma(eframe::egui::Color32::WHITE, 0.05) } else { palette.tint };
         p.circle_filled(play.center(), radius, paint::with_alpha(fill, dim));
         let ink = paint::with_alpha(palette.tint_ink, dim);
+        let size = radius * 19.0 / 23.0;
         if playing {
-            paint::icon(p, Icon::Pause, play.center(), 19.0 * button.scale, ink, 2.2);
+            paint::icon(p, Icon::Pause, play.center(), size, ink, 2.2);
         } else {
-            paint::icon(p, Icon::Play, play.center() + vec2(1.0, 0.0), 19.0 * button.scale, ink, 2.2);
+            paint::icon(p, Icon::Play, play.center() + vec2(size / 19.0, 0.0), size, ink, 2.2);
         }
         if button.clicked {
             self.source.send(MediaCommand::TogglePlayPause);

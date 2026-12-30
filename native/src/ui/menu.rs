@@ -7,33 +7,36 @@ use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{self, Align, Color32, Id, Key, Pos2, Rect, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 
 use crate::background::{self, Status};
-use crate::model::{EqTarget, LyricsSize, TrayAction};
+use crate::model::{EqTarget, Folded, LyricsSize, Skin, TrayAction};
 use crate::usage::{self, Meter, Usage};
 
 use super::anim::{self, Tween};
 use super::fonts::{Weight, font};
 use super::paint::{self, Fx, Icon, Style, white};
-use super::{App, WIN_H, WIN_W, pick, win};
+use super::settings_view::Picture;
+use super::{App, WIN_H, pick, win};
 
 const WIDTH: f32 = 272.0;
 const PAD: f32 = 8.0;
 const RADIUS: f32 = 16.0;
 const HEADER_H: f32 = 30.0;
-const USAGE_H: f32 = 58.0;
+pub const USAGE_H: f32 = 58.0;
 const ROW_H: f32 = 26.0;
 const GAP: f32 = 9.0;
 const FOOTER_H: f32 = 30.0;
-const ROWS: f32 = 11.0;
+const ROWS: f32 = 13.0;
 const GAPS: f32 = 5.0;
 const HEIGHT: f32 = PAD * 2.0 + HEADER_H + USAGE_H + ROWS * ROW_H + GAPS * GAP + FOOTER_H;
 /// The menu stays this far inside the window and the screen.
 const MARGIN: f32 = 4.0;
-// With the pill at the very edge of the screen, 478 points of the window are still on it.
-const _: () = assert!(HEIGHT <= 478.0 - 2.0 * MARGIN);
+// With the pill at the very edge of the screen, its half of the window is still on it.
+const _: () = assert!(HEIGHT + ROW_H <= (WIN_H + super::PILL_H) / 2.0 - 2.0 * MARGIN);
 /// The background page's preview, and its field and buttons.
-const PREVIEW_H: f32 = 172.0;
+const PREVIEW_H: f32 = 96.0;
 const FIELD_H: f32 = 30.0;
 const NOTE_H: f32 = 34.0;
+/// What an empty field for a picture says while it's typed in.
+pub const SOURCE_HINT: &str = "https://… or C:\\…";
 
 const LABEL: Style = Style::new(12.5, Weight::Medium, 16.0);
 const NOTE: Style = Style::new(11.0, Weight::Medium, 15.0);
@@ -41,6 +44,10 @@ const VALUE: Style = Style::new(11.5, Weight::Semibold, 14.0);
 
 const OPACITIES: [f32; 4] = [0.5, 0.6, 0.75, 0.9];
 const DIMS: [f32; 5] = [0.0, 0.2, 0.4, 0.6, 0.8];
+/// Points of blur, and what each is called.
+const BLURS: [(f32, &str); 6] = [(0.0, "Off"), (2.0, "Very low"), (4.0, "Low"), (8.0, "Medium"), (14.0, "High"), (24.0, "Very high")];
+const COLORS: [f32; 6] = [0.0, 0.5, 0.75, 1.0, 1.35, 1.7];
+const ZOOMS: [f32; 6] = [1.0, 1.15, 1.3, 1.5, 2.0, 2.5];
 const FADE_DELAYS_MS: [u32; 3] = [3000, 4000, 5000];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,10 +57,69 @@ enum Page {
     Background,
 }
 
-/// The background's link or path while it's being typed.
-struct Typing {
-    text: String,
+/// A line of text being typed: a link, a path, a search.
+#[derive(Default)]
+pub struct Typing {
+    pub text: String,
+    /// The field has been given the keyboard.
     focused: bool,
+    /// The window had the keyboard at some point.
+    had_window: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Typed {
+    Going,
+    /// Another window has the keyboard now.
+    Away,
+    /// Enter, or a click elsewhere.
+    Done,
+    Escaped,
+}
+
+impl Typing {
+    pub fn new(text: String) -> Typing {
+        Typing { text, ..Typing::default() }
+    }
+
+    /// The text field, in a box already drawn. All of it is selected at first.
+    pub fn edit(&mut self, ui: &Ui, clip: Rect, inside: Rect, id: &str, hint: &str, most: usize) -> Typed {
+        let id = Id::unique(id);
+        let ctx = ui.ctx().clone();
+        let builder = UiBuilder::new().max_rect(inside).layer_id(ui.layer_id());
+        let mut child = Ui::new(ctx.clone(), id.with("row"), builder);
+        child.set_clip_rect(inside.expand2(vec2(1.0, 4.0)).intersect(clip));
+        let edit = egui::TextEdit::singleline(&mut self.text)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .font(font(12.5, Weight::Medium))
+            .text_color(white(1.0))
+            .hint_text(hint)
+            .char_limit(most)
+            .desired_width(inside.width());
+        let response = child.add(edit);
+        if !self.focused {
+            self.focused = true;
+            response.request_focus();
+            let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::select_all_str(&self.text)));
+            state.store(&ctx, id);
+            ctx.request_repaint();
+            return Typed::Going;
+        }
+        let (escape, enter, here) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter), i.focused));
+        self.had_window |= here;
+        if escape {
+            Typed::Escaped
+        } else if enter || response.lost_focus() {
+            Typed::Done
+        } else if self.had_window && !here {
+            Typed::Away
+        } else {
+            Typed::Going
+        }
+    }
 }
 
 pub struct State {
@@ -97,6 +163,16 @@ impl State {
         self.open.then_some(self.rect)
     }
 
+    /// It's on the screen, if only fading away.
+    pub fn visible(&self, now: f64) -> bool {
+        self.open || self.alpha.value(now) > 0.001
+    }
+
+    /// The window's corner moved by this much the other way.
+    pub fn shift(&mut self, by: egui::Vec2) {
+        self.rect = self.rect.translate(by);
+    }
+
     /// Gone at once, without fading (the overlay is being hidden).
     pub fn vanish(&mut self) {
         self.open = false;
@@ -106,16 +182,16 @@ impl State {
 
 /// Where the menu goes for a right click at `at`: below it, else above it, else wherever it fits
 /// in `area` (the part of the window that's on the screen).
-fn place(at: Pos2, area: Rect) -> Rect {
+fn place(at: Pos2, area: Rect, height: f32) -> Rect {
     let left = at.x.min(area.right() - WIDTH).max(area.left());
-    let top = if at.y + HEIGHT <= area.bottom() {
+    let top = if at.y + height <= area.bottom() {
         at.y.max(area.top())
-    } else if at.y - HEIGHT >= area.top() {
-        at.y.min(area.bottom()) - HEIGHT
+    } else if at.y - height >= area.top() {
+        at.y.min(area.bottom()) - height
     } else {
-        (area.bottom() - HEIGHT).max(area.top())
+        (area.bottom() - height).max(area.top())
     };
-    Rect::from_min_size(pos2(left, top), vec2(WIDTH, HEIGHT))
+    Rect::from_min_size(pos2(left, top), vec2(WIDTH, height))
 }
 
 /// The choice `by` steps away from the one nearest to the value; None past the ends.
@@ -126,12 +202,13 @@ fn step<T: Copy>(choices: &[T], distance: impl Fn(T) -> f32, by: i32) -> Option<
 
 /// Covers the pill and the card while the menu is open, so a click beside it only closes it.
 fn cover(ui: &Ui) {
-    ui.interact(Rect::from_min_size(Pos2::ZERO, vec2(WIN_W, WIN_H)), Id::unique("menu-outside"), Sense::click_and_drag());
+    ui.interact(ui.clip_rect(), Id::unique("menu-outside"), Sense::click_and_drag());
 }
 
 impl App {
+    /// The menu and its place are in base points (see `place`); `ppp`: the screen's scale.
     pub(super) fn open_menu(&mut self, at: Pos2, ppp: f32) {
-        let mut area = Rect::from_min_size(Pos2::ZERO, vec2(WIN_W, WIN_H));
+        let mut area = self.window_box();
         if let Some(window) = self.window {
             let rect = window.rect();
             let origin = vec2(rect.left as f32, rect.top as f32);
@@ -140,7 +217,9 @@ impl App {
             let local = |p: Pos2| ((p - origin).to_vec2() / ppp).to_pos2();
             area = area.intersect(Rect::from_min_max(local(screen.min), local(screen.max)));
         }
-        self.menu.rect = place(at, area.shrink(MARGIN));
+        // One row more: the other visualizer's style.
+        let height = HEIGHT + if self.settings.new_visualizer { ROW_H } else { 0.0 };
+        self.menu.rect = place(at, area.shrink(MARGIN), height);
         self.menu.open = true;
         self.menu.page = Page::Main;
         self.menu.page_alpha.snap(1.0);
@@ -274,15 +353,28 @@ impl App {
         if self.menu_switch(m, "Visualizer", self.settings.visualizer) {
             action = Some(TrayAction::ToggleVisualizer);
         }
+        if self.settings.new_visualizer {
+            let style = self.settings.visualizer_style;
+            if let Some(style) = m.stepper("Visualizer style", style.label(), Some(style.next(-1)), Some(style.next(1))) {
+                self.change_settings(|s| s.pick_visualizer(style));
+            }
+        }
         if self.menu_switch(m, "Beat reaction", self.settings.beat_reaction) {
             action = Some(TrayAction::ToggleBeatReaction);
         }
-        if m.command("Background and fading", Icon::ChevronRight) {
+        if self.menu_switch(m, "Light around the mouse", self.settings.spotlight) {
+            self.change_settings(|s| s.spotlight = !s.spotlight);
+        }
+        if m.command("Style and background", Icon::ChevronRight) {
             page = Some(Page::Background);
         }
         m.separator();
         if m.command("Players", Icon::ChevronRight) {
             page = Some(Page::Players);
+        }
+        let mut settings = false;
+        if m.command("All settings", Icon::SlidersHorizontal) {
+            (settings, done) = (true, true);
         }
         if m.command("Reset position", Icon::RotateCcw) {
             (action, done) = (Some(TrayAction::ResetPosition), true);
@@ -297,6 +389,9 @@ impl App {
         }
         if let Some(page) = page {
             self.open_page(page);
+        }
+        if settings {
+            self.open_settings();
         }
         if let Some(action) = action {
             self.pick(m, action);
@@ -329,16 +424,27 @@ impl App {
         }
     }
 
-    /// The picture behind the overlay, and how it fades while it isn't used.
+    /// The picture behind the overlay, and how it is while it isn't used: faded, a pill or a logo.
     fn background_page(&mut self, m: &mut Menu, bottom: f32) {
-        if m.back("Background and fading") {
+        if m.back("Style and background") {
             self.open_page(Page::Main);
         }
+        let skin = self.settings.skin;
+        if let Some(skin) = m.stepper("Style", skin.label(), Some(skin.next(-1)), Some(skin.next(1))) {
+            self.settings.skin = skin;
+            self.settings_changed();
+            self.moving = true;
+        }
+        m.y += 4.0;
         let preview = m.take(PREVIEW_H);
         m.p.rect_filled(preview, 10.0, white(0.06));
         let status = self.background.status();
         let picture = self.picture_alpha.value(self.now);
-        if picture < 1.0 {
+        if picture < 1.0 && skin != Skin::Classic {
+            let mut p = m.p.clone();
+            p.multiply_opacity(1.0 - picture);
+            self.draw_skin_preview(&p, Rect::from_center_size(preview.center(), vec2(144.0, 84.0)), skin);
+        } else if picture < 1.0 {
             let text = if status == Status::Loading { "Loading…" } else { "The song's artwork, blurred" };
             m.centred(text, NOTE, preview, white(0.5 * (1.0 - picture)));
         }
@@ -360,10 +466,7 @@ impl App {
             }
             Some(1) => {
                 self.finish_typing(false);
-                if self.picking.is_none() {
-                    let ctx = m.ui.ctx().clone();
-                    self.picking = Some(pick::picture(move || ctx.request_repaint()));
-                }
+                self.choose_picture(m.ui.ctx(), Picture::Background);
                 self.close_menu();
             }
             Some(_) => {
@@ -376,21 +479,42 @@ impl App {
         let dim = self.settings.background_dim;
         let dims = |by| step(&DIMS, |d| (d - dim).abs(), by);
         if let Some(dim) = m.stepper("Darken picture", &format!("{:.0}%", dim * 100.0), dims(-1), dims(1)) {
-            self.settings.background_dim = dim;
-            self.settings_changed();
+            self.change_settings(|s| s.background_dim = dim);
+        }
+        let blur = self.settings.background_blur;
+        let blurs = |by| step(&BLURS, |b| (b.0 - blur).abs(), by);
+        let name = blurs(0).map_or("", |b| b.1);
+        if let Some((blur, _)) = m.stepper("Blur", name, blurs(-1), blurs(1)) {
+            self.change_settings(|s| s.background_blur = blur);
+        }
+        let color = self.settings.background_color;
+        let colors = |by| step(&COLORS, |c| (c - color).abs(), by);
+        if let Some(color) = m.stepper("Colour strength", &format!("{:.0}%", color * 100.0), colors(-1), colors(1)) {
+            self.change_settings(|s| s.background_color = color);
+        }
+        let zoom = self.settings.background_zoom;
+        let zooms = |by| step(&ZOOMS, |z| (z - zoom).abs(), by);
+        if let Some(zoom) = m.stepper("Zoom", &format!("{:.0}%", zoom * 100.0), zooms(-1), zooms(1)) {
+            self.change_settings(|s| s.background_zoom = zoom);
+        }
+        if self.menu_switch(m, "Use the picture's colours", self.settings.background_tints) {
+            self.change_settings(|s| s.background_tints = !s.background_tints);
         }
         m.separator();
         let opacity = self.settings.idle_opacity;
         let opacities = |by| step(&OPACITIES, |o| (o - opacity).abs(), by);
         if let Some(opacity) = m.stepper("Faded opacity", &format!("{:.0}%", opacity * 100.0), opacities(-1), opacities(1)) {
-            self.settings.idle_opacity = opacity;
-            self.settings_changed();
+            self.change_settings(|s| s.idle_opacity = opacity);
         }
         let delay = self.settings.idle_delay_ms;
         let delays = |by| step(&FADE_DELAYS_MS, |d| d.abs_diff(delay) as f32, by);
         if let Some(delay) = m.stepper("Fade after", &format!("{} s", delay as f32 / 1000.0), delays(-1), delays(1)) {
-            self.settings.idle_delay_ms = delay;
-            self.settings_changed();
+            self.change_settings(|s| s.idle_delay_ms = delay);
+        }
+        let logo = self.settings.folded == Folded::Logo;
+        let (name, less, more) = if logo { ("Logo", Some(Folded::Pill), None) } else { ("Pill", None, Some(Folded::Logo)) };
+        if let Some(folded) = m.stepper("Fold into", name, less, more) {
+            self.set_folded(folded);
         }
         debug_assert!(m.y <= bottom, "the background page ends at {}, past {bottom}", m.y);
     }
@@ -408,7 +532,7 @@ impl App {
             let galley = paint::truncated(&m.p, text, LABEL, inside.width(), Align::LEFT);
             paint::text(&m.p, &galley, pos2(inside.left(), rect.center().y - galley.size().y / 2.0), white(ink), Fx::default());
             if clicked {
-                self.menu.typing = Some(Typing { text: source.clone(), focused: false });
+                self.menu.typing = Some(Typing::new(source.clone()));
                 if let Some(window) = self.window {
                     window.set_typing(true);
                 }
@@ -418,38 +542,11 @@ impl App {
         };
         m.p.rect_filled(rect, 8.0, white(0.14));
         m.p.rect_stroke(rect, 8.0, Stroke::new(1.0, white(0.4)), StrokeKind::Inside);
-        let id = Id::unique("background-source-edit");
-        let ctx = m.ui.ctx().clone();
-        let builder = UiBuilder::new().max_rect(inside).layer_id(m.ui.layer_id());
-        let mut child = Ui::new(ctx.clone(), Id::unique("background-source-row"), builder);
-        child.set_clip_rect(inside.expand2(vec2(1.0, 4.0)));
-        let edit = egui::TextEdit::singleline(&mut typing.text)
-            .id(id)
-            .frame(egui::Frame::NONE)
-            .margin(egui::Margin::ZERO)
-            .font(font(12.5, Weight::Medium))
-            .text_color(white(1.0))
-            .hint_text("https://… or C:\\…")
-            .char_limit(background::SOURCE_MAX)
-            .desired_width(inside.width());
-        let response = child.add(edit);
-        if !typing.focused {
-            typing.focused = true;
-            response.request_focus();
-            let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
-            state.cursor.set_char_range(Some(CCursorRange::select_all_str(&typing.text)));
-            state.store(&ctx, id);
-            self.moving = true;
-            return;
-        }
-        let (escape, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
-        if escape {
-            self.finish_typing(false);
-        } else if enter || response.lost_focus() {
-            self.finish_typing(true);
-        } else {
+        match typing.edit(m.ui, inside.expand(4.0), inside, "background-source-edit", SOURCE_HINT, background::SOURCE_MAX) {
+            Typed::Escaped => self.finish_typing(false),
+            Typed::Done => self.finish_typing(true),
             // The text cursor blinks.
-            self.wake_in(0.5);
+            Typed::Going | Typed::Away => self.wake_in(0.5),
         }
     }
 
@@ -465,27 +562,43 @@ impl App {
             let x = row.left() + 8.0 + paint::line(&m.p, label, LABEL).size().x + 7.0;
             m.text(after, NOTE, x, row.center().y + 0.5, white(0.42));
         }
-        let t = self.spring(&format!("menu-switch-{id}"), if on { 1.0 } else { 0.0 }, anim::SHELL).clamp(0.0, 1.0);
-        let track = Rect::from_center_size(pos2(row.right() - 8.0 - 14.0, row.center().y), vec2(28.0, 16.0));
-        m.p.rect_filled(track, 8.0, white(0.16).lerp_to_gamma(self.palette.tint, t));
-        let knob = pos2(track.left() + 8.0 + 12.0 * t, track.center().y);
-        m.p.circle_filled(knob, 6.0, white(0.92).lerp_to_gamma(self.palette.tint_ink, t));
+        self.draw_small_switch(&m.p, &format!("menu-switch-{id}"), pos2(row.right() - 8.0, row.center().y), on);
         clicked
     }
 
-    /// Music only, or everything on the device.
+    /// A switch, 28 points wide, with its right end there.
+    pub(super) fn draw_small_switch(&mut self, p: &egui::Painter, id: &str, right: Pos2, on: bool) {
+        let t = self.spring(id, if on { 1.0 } else { 0.0 }, anim::SHELL).clamp(0.0, 1.0);
+        let track = Rect::from_center_size(right - vec2(14.0, 0.0), vec2(28.0, 16.0));
+        p.rect_filled(track, 8.0, white(0.16).lerp_to_gamma(self.palette.tint, t));
+        let knob = pos2(track.left() + 8.0 + 12.0 * t, track.center().y);
+        p.circle_filled(knob, 6.0, white(0.92).lerp_to_gamma(self.palette.tint_ink, t));
+    }
+
+    /// CPU and memory with their graphs, USAGE_H high, read again every second.
+    pub(super) fn draw_usage(&mut self, ui: &Ui, p: &egui::Painter, rect: Rect) {
+        self.menu.meter.tick();
+        self.wake_in(usage::EVERY.as_secs_f64());
+        let mut m = Menu { ui, p: p.clone(), live: false, left: rect.left(), right: rect.right(), y: rect.top() };
+        m.usage(&self.menu.meter, self.palette.tint);
+    }
+
+    /// The music only, the apps picked, or everything on the device.
     fn menu_targets(&mut self, m: &mut Menu) -> Option<EqTarget> {
         let row = m.plain_row("Applies to");
         let current = self.settings.eq.target;
         let right = row.right() - 8.0;
-        let bar = Rect::from_min_max(pos2(right - 144.0, row.top() + 3.0), pos2(right, row.bottom() - 3.0));
+        let bar = Rect::from_min_max(pos2(right - 168.0, row.top() + 3.0), pos2(right, row.bottom() - 3.0));
         m.p.rect_filled(bar, 7.0, white(0.07));
-        let t = self.spring("menu-target", if current == EqTarget::Device { 1.0 } else { 0.0 }, anim::SHELL).clamp(0.0, 1.0);
-        let half = vec2(bar.width() / 2.0, bar.height());
-        m.p.rect_filled(Rect::from_min_size(bar.min + vec2(half.x * t, 0.0), half).shrink(1.5), 5.5, white(0.17));
+        let targets = [(EqTarget::Music, "Music"), (EqTarget::Apps, "Apps"), (EqTarget::Device, "Everything")];
+        let widths = [0.29, 0.27, 0.44].map(|share| share * bar.width());
+        let at = targets.iter().position(|(target, _)| *target == current).unwrap_or(0);
+        let left = self.spring("menu-target", widths[..at].iter().sum(), anim::SHELL).clamp(0.0, bar.width());
+        let width = self.spring("menu-target-width", widths[at], anim::SHELL).clamp(0.0, bar.width() - left);
+        m.p.rect_filled(Rect::from_min_size(bar.min + vec2(left, 0.0), vec2(width, bar.height())).shrink(1.5), 5.5, white(0.17));
         let mut picked = None;
-        for (index, (target, label)) in [(EqTarget::Music, "Music only"), (EqTarget::Device, "Everything")].into_iter().enumerate() {
-            let part = Rect::from_min_size(bar.min + vec2(half.x * index as f32, 0.0), half);
+        for (index, (target, label)) in targets.into_iter().enumerate() {
+            let part = Rect::from_min_size(bar.min + vec2(widths[..index].iter().sum(), 0.0), vec2(widths[index], bar.height()));
             let (hovered, clicked) = m.press(label, part);
             let ink = if target == current {
                 0.95
@@ -528,6 +641,9 @@ impl Menu<'_> {
             return (false, false);
         }
         let response = self.ui.interact(rect, Id::unique("menu").with(id), Sense::click());
+        if response.clicked() {
+            crate::sound::play(crate::sound::Sound::Press);
+        }
         (response.hovered(), response.clicked())
     }
 
@@ -698,20 +814,21 @@ impl Menu<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::WIN_W;
     use super::*;
 
     const WINDOW: Rect = Rect { min: Pos2::ZERO, max: pos2(WIN_W, WIN_H) };
 
     #[test]
     fn opens_below_the_cursor_or_above_it_and_stays_on_screen() {
-        assert_eq!(place(pos2(60.0, 430.0), WINDOW).min, pos2(60.0, 430.0));
+        assert_eq!(place(pos2(60.0, 430.0), WINDOW, HEIGHT).min, pos2(60.0, 430.0));
         // The pill at the bottom of the screen: the window goes on below it.
-        let cut = Rect::from_min_max(Pos2::ZERO, pos2(WIN_W, 486.0));
-        assert_eq!(place(pos2(60.0, 470.0), cut).bottom(), 470.0);
+        let cut = Rect::from_min_max(Pos2::ZERO, pos2(WIN_W, 566.0));
+        assert_eq!(place(pos2(60.0, 550.0), cut, HEIGHT).bottom(), 550.0);
         // Too far right, and not enough room either way.
-        let top = Rect::from_min_max(pos2(0.0, 414.0), WINDOW.max);
-        for (at, area) in [(pos2(350.0, 430.0), WINDOW), (pos2(200.0, 440.0), cut), (pos2(40.0, 470.0), top)] {
-            let menu = place(at, area);
+        let top = Rect::from_min_max(pos2(0.0, 494.0), WINDOW.max);
+        for (at, area) in [(pos2(350.0, 430.0), WINDOW), (pos2(200.0, 480.0), cut), (pos2(40.0, 550.0), top)] {
+            let menu = place(at, area, HEIGHT);
             assert!(area.contains_rect(menu), "{menu:?} isn't in {area:?}");
         }
     }

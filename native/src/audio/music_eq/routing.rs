@@ -1,5 +1,5 @@
-//! Sends one app's sound to another output device, the way Windows Settings > Sound > Volume
-//! mixer does: that's how only the music app gets equalized. Ported from AudioRouting in
+//! Sends apps' sound to another output device, the way Windows Settings > Sound > Volume
+//! mixer does: that's how only the music app (or the apps picked) gets equalized. Ported from AudioRouting in
 //! resources/media-native.cs.
 //!
 //! Windows' own per-app output setting isn't a documented API (EarTrumpet and SoundSwitch use it
@@ -188,31 +188,30 @@ impl Routing {
         self.factory.as_ref()?.get(pid, 1).map(|path| endpoint_of_path(&path))
     }
 
-    /// Sends the app's sound to the device. Anything routed before for another app goes back to
-    /// the default first. Returns how many of the app's processes were routed.
+    /// Sends the app's sound to the device; other apps routed stay where they are. Returns how
+    /// many of the app's processes are routed.
     pub fn route(&mut self, sessions: &mut Sessions, app: &str, endpoint: &str) -> usize {
         self.last_error = None;
         if app.is_empty() || endpoint.is_empty() || !self.available() {
             return 0;
         }
-        let mut others: Vec<String> = Vec::new();
-        for entry in self.routed.values() {
-            if entry.app != app && !others.contains(&entry.app) {
-                others.push(entry.app.clone());
-            }
-        }
-        for other in others {
-            self.unroute(sessions, &other);
-        }
         let mut count = 0;
         for pid in sessions.process_ids(app) {
-            if self.routed.contains_key(&pid) {
+            // Never the overlay itself: its sound is the equalized copy.
+            if pid == std::process::id() {
+                continue;
+            }
+            if let Some(entry) = self.routed.get_mut(&pid) {
+                // The same process under another id ("Spotify.exe", "spotify.exe"): now this one's.
+                entry.app = app.to_string();
                 count += 1;
                 continue;
             }
             let hr = self.set(pid, Some(endpoint));
             if hr.is_err() {
                 self.last_error = Some(format!("Windows refused to move the app's sound (0x{:08X})", hr.0 as u32));
+                // One of the two roles may have gone through: never leave half a route behind.
+                let _ = self.set(pid, None);
                 continue;
             }
             // SAFETY: opening a handle that's closed when the route is undone.
@@ -224,16 +223,26 @@ impl Routing {
     }
 
     /// Sends the app's sound back to the default device: the processes routed in this run, and
-    /// any running process an earlier run routed. Returns how many processes changed.
-    pub fn unroute(&mut self, sessions: &mut Sessions, app: &str) -> usize {
+    /// any running process an earlier run routed. Returns how many processes changed, and
+    /// whether a process routed in this run and still running couldn't be sent back (it stays
+    /// listed, to be tried again).
+    pub fn unroute(&mut self, sessions: &mut Sessions, app: &str) -> (usize, bool) {
         if app.is_empty() || !self.available() {
-            return 0;
+            return (0, false);
         }
         let mut count = 0;
+        let mut failed = false;
         let done: Vec<u32> = self.routed.iter().filter(|(_, r)| r.app == app).map(|(pid, _)| *pid).collect();
         for pid in &done {
             if self.set(*pid, None).is_ok() {
                 count += 1;
+            } else if self.routed.get(pid).and_then(|r| r.handle).is_some_and(|handle| {
+                // SAFETY: polling a handle this module owns.
+                let state = unsafe { WaitForSingleObject(handle, 0) };
+                state != WAIT_OBJECT_0
+            }) {
+                failed = true;
+                continue;
             }
             if let Some(Routed { handle: Some(handle), .. }) = self.routed.remove(pid) {
                 // SAFETY: the handle was opened by route() and is closed once.
@@ -243,7 +252,7 @@ impl Routing {
         // Every process of the app, with an audio session or not: resetting one that was never
         // routed changes nothing, and missing one leaves the app silent on the cable.
         let mut others = sessions.process_ids(app);
-        let by_name = super::sessions::all_process_ids(app);
+        let by_name = super::sessions::all_process_ids(app, sessions.is_exact(app));
         crate::log::log(
             "routing",
             &format!("unroute {app}: {} routed this run, {} with sound, {} running", done.len(), others.len(), by_name.len()),
@@ -258,18 +267,27 @@ impl Routing {
                 count += 1;
             }
         }
-        count
+        (count, failed)
     }
 
-    /// Everything routed in this run back to the default.
-    pub fn unroute_all(&mut self, sessions: &mut Sessions) -> usize {
+    /// Everything routed in this run back to the default. Also the apps that couldn't be.
+    pub fn unroute_all(&mut self, sessions: &mut Sessions) -> (usize, Vec<String>) {
         let mut apps: Vec<String> = Vec::new();
         for entry in self.routed.values() {
             if !apps.contains(&entry.app) {
                 apps.push(entry.app.clone());
             }
         }
-        apps.iter().map(|app| self.unroute(sessions, app)).sum()
+        let mut count = 0;
+        let mut failed = Vec::new();
+        for app in apps {
+            let (n, refused) = self.unroute(sessions, &app);
+            count += n;
+            if refused {
+                failed.push(app);
+            }
+        }
+        (count, failed)
     }
 
     /// Apps whose routed process has quit since the last call. Their route is undone while the

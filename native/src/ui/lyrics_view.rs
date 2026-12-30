@@ -17,7 +17,7 @@ pub const HEIGHT: f32 = 440.0;
 /// Scrolling by hand stops the lyrics following the song for this long.
 const MANUAL_SCROLL_HOLD: f64 = 3.5;
 /// One press of Sooner/Later moves the lyrics this much; held down, it keeps going.
-const NUDGE_MS: f64 = 250.0;
+pub const NUDGE_MS: f64 = 250.0;
 const NUDGE_REPEAT_DELAY: f64 = 0.38;
 const NUDGE_REPEAT: f64 = 0.09;
 /// The list fades out over this much at its top and bottom (the CSS mask).
@@ -345,14 +345,7 @@ impl App {
         let offset = self.offset();
         let style = Style::new(10.5, Weight::Bold, 24.0);
         let fx = Fx { shadows, ..Fx::default() };
-        let label = if offset == 0.0 {
-            "In sync".to_owned()
-        } else {
-            let seconds = format!("{:.2}", offset.abs() / 1000.0);
-            let seconds = seconds.strip_suffix('0').unwrap_or(&seconds).to_owned();
-            format!("{seconds}s {}", if offset > 0.0 { "sooner" } else { "later" })
-        };
-        let middle = paint::line(p, &label, style);
+        let middle = paint::line(p, &nudge_text(offset), style);
         let later = paint::line(p, "Later", style);
         let sooner = paint::line(p, "Sooner", style);
         let middle_w = middle.size().x.max(86.0 - 16.0) + 16.0;
@@ -419,16 +412,30 @@ impl App {
         let color = white(if offset == 0.0 { 0.35 } else { 0.8 });
         paint::text(p, &middle, pos2(middle_rect.center().x - middle.size().x / 2.0, middle_rect.top()), color, fx);
 
-        if let Some(step) = step
-            && let Some(key) = self.track_key.clone()
-        {
-            let value = self.offsets.get(&key).copied().unwrap_or(0.0) + step;
-            if value.abs() < 1e-6 {
-                self.offsets.remove(&key);
-            } else {
-                self.offsets.insert(key, value);
-            }
-            self.lyrics_view.followed = None;
+        if let Some(step) = step {
+            self.nudge_lyrics(step);
         }
     }
+
+    /// Moves this song's lyrics by so many ms (positive: sooner).
+    pub(super) fn nudge_lyrics(&mut self, step: f64) {
+        let Some(key) = self.track_key.clone() else { return };
+        let value = self.offsets.get(&key).copied().unwrap_or(0.0) + step;
+        if value.abs() < 1e-6 {
+            self.offsets.remove(&key);
+        } else {
+            self.offsets.insert(key, value);
+        }
+        self.lyrics_view.followed = None;
+    }
+}
+
+/// "In sync", "0.25s sooner".
+pub fn nudge_text(offset: f64) -> String {
+    if offset == 0.0 {
+        return "In sync".to_owned();
+    }
+    let seconds = format!("{:.2}", offset.abs() / 1000.0);
+    let seconds = seconds.strip_suffix('0').unwrap_or(&seconds);
+    format!("{seconds}s {}", if offset > 0.0 { "sooner" } else { "later" })
 }

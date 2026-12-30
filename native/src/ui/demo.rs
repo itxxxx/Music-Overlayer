@@ -1,12 +1,21 @@
 //! Demo mode (MUSIC_OVERLAYER_DEMO=1): a made-up player with generated artwork and synced
 //! lyrics, so the overlay can be looked at without a real player or the network.
-//! MUSIC_OVERLAYER_DEMO_VIEW=card|lyrics|see-through|eq|menu opens and pins that view for screenshots,
-//! MUSIC_OVERLAYER_DEMO_PAUSED=1 starts paused. The bars move by themselves, a beat is "heard"
-//! a few seconds after it's asked for, and the player has a volume of its own.
+//! MUSIC_OVERLAYER_DEMO_VIEW=card|lyrics|see-through|eq|big|settings|menu opens and pins that view for screenshots,
+//! MUSIC_OVERLAYER_DEMO_PAUSED=1 starts paused, MUSIC_OVERLAYER_DEMO_EMPTY=1 plays nothing,
+//! MUSIC_OVERLAYER_DEMO_SONG=2 starts with the other song, MUSIC_OVERLAYER_DEMO_COVER=file.png
+//! gives both that artwork,
+//! MUSIC_OVERLAYER_DEMO_LIGHT=x,y keeps the light around the mouse there (window points).
+//! MUSIC_OVERLAYER_DEMO_TURN=<radians> keeps the turning logos turned that far.
+//! The bars move by themselves, a beat is "heard" a few seconds after it's asked for, and the
+//! player has a volume of its own.
 //! MUSIC_OVERLAYER_DEMO_EQ=missing|restart|norouting|error|installing shows the equalizer's
 //! notices (default: everything set up). MUSIC_OVERLAYER_DEMO_SHOT=file.png saves what the
 //! overlay draws (its own pixels only, on transparency) after MUSIC_OVERLAYER_DEMO_SHOT_AFTER
 //! seconds (2.5) and quits.
+//! A view with "+menu" after it has the menu open over it.
+//! MUSIC_OVERLAYER_DEMO_GRAB=<points>[,<seconds>] pulls the card's grab bar that far down, over a
+//! second from then on (1.5), and MUSIC_OVERLAYER_DEMO_NOTES=file.txt gets a line for every frame:
+//! where the card and the mouse are on the screen.
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -14,10 +23,22 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, Rgba, RgbaImage};
 
-use crate::model::{ApoStatus, Cover, LyricLine, LyricsResult, LyricsStatus, MediaCommand, MediaSnapshot, MusicEqStatus, Player, PlayerKind, RepeatMode, Track};
+use crate::model::{ApoStatus, AppIcon, AudioApp, Cover, LyricLine, LyricsResult, LyricsStatus, MediaCommand, MediaSnapshot, MusicEqStatus, Player, PlayerKind, RepeatMode, SessionChoice, Track};
 
 pub fn enabled() -> bool {
     std::env::var("MUSIC_OVERLAYER_DEMO").is_ok_and(|v| v == "1")
+}
+
+/// Where the light around the mouse is, for pictures of it.
+pub fn light() -> Option<eframe::egui::Pos2> {
+    let at = std::env::var("MUSIC_OVERLAYER_DEMO_LIGHT").ok()?;
+    let (x, y) = at.split_once(',')?;
+    Some(eframe::egui::pos2(x.parse().ok()?, y.parse().ok()?))
+}
+
+/// How far the turning logos stay turned, for pictures of them turned.
+pub fn turn() -> Option<f32> {
+    std::env::var("MUSIC_OVERLAYER_DEMO_TURN").ok()?.parse().ok()
 }
 
 /// Where to save a picture of the overlay, and after how many seconds.
@@ -28,6 +49,43 @@ pub fn shot() -> Option<(std::path::PathBuf, f64)> {
 }
 
 /// Saves the drawn part of a frame as PNG (cropped to what isn't transparent).
+/// The mouse pulling the card's grab bar, without moving the real one.
+#[derive(Clone, Copy)]
+pub struct Pull {
+    points: f32,
+    start: f64,
+    /// Where the bar was taken, in pixels, and whether it's held.
+    pub from: Option<eframe::egui::Pos2>,
+    pub held: bool,
+}
+
+pub fn pull() -> Option<Pull> {
+    let wanted = std::env::var("MUSIC_OVERLAYER_DEMO_GRAB").ok()?;
+    let (points, start) = wanted.split_once(',').unwrap_or((&wanted, "1.5"));
+    Some(Pull { points: points.parse().ok()?, start: start.parse().ok()?, from: None, held: false })
+}
+
+impl Pull {
+    /// How far it has come by now, and whether the button is down; None before and long after.
+    pub fn at(&self, now: f64) -> Option<(f32, bool)> {
+        let t = now - self.start;
+        let moved = self.points * super::anim::ease_in_out((t as f32 - 0.1).clamp(0.0, 1.0));
+        (-0.3..2.0).contains(&t).then_some((moved, (0.0..1.4).contains(&t)))
+    }
+}
+
+pub fn notes() -> bool {
+    enabled() && std::env::var_os("MUSIC_OVERLAYER_DEMO_NOTES").is_some()
+}
+
+pub fn note(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("MUSIC_OVERLAYER_DEMO_NOTES") else { return };
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 pub fn save_shot(image: &eframe::egui::ColorImage, path: &std::path::Path) {
     let [w, h] = image.resolution();
     let pixels = image.pixels();
@@ -128,6 +186,30 @@ fn seen() -> Vec<Player> {
     ]
 }
 
+/// Pretend apps: id, name and their icon's hue.
+const APPS: [(&str, &str, f32); 7] = [
+    ("demo.exe", "Demo Player", 285.0),
+    ("opera.exe", "Opera", 355.0),
+    ("discord.exe", "Discord", 235.0),
+    ("spotify.exe", "Spotify", 140.0),
+    ("robloxplayerbeta.exe", "Roblox", 200.0),
+    ("vlc.exe", "VLC media player", 30.0),
+    ("obs64.exe", "OBS Studio", 260.0),
+];
+
+fn app_icon(hue: f32) -> AppIcon {
+    const N: usize = 32;
+    let mut rgba = Vec::with_capacity(N * N * 4);
+    for y in 0..N {
+        for x in 0..N {
+            let d = ((x as f32 - 15.5).powi(2) + (y as f32 - 15.5).powi(2)).sqrt();
+            let c = super::art::hsl(hue, 0.75, if d < 6.0 { 0.9 } else { 0.5 });
+            rgba.extend([c.r(), c.g(), c.b(), ((15.5 - d).clamp(0.0, 1.0) * 255.0) as u8]);
+        }
+    }
+    AppIcon { size: N, rgba }
+}
+
 struct State {
     song: usize,
     playing: bool,
@@ -139,6 +221,8 @@ struct State {
     volume: f32,
     /// Since when a beat has been asked for.
     beat_since: Option<Instant>,
+    /// The pretend apps' levels and mutes, changed on the equalizer.
+    levels: std::collections::HashMap<String, (f32, bool)>,
     /// When a pretend setup was started (it "finishes" a few seconds later).
     installing: Option<Instant>,
 }
@@ -152,12 +236,15 @@ pub struct Demo {
     started: Instant,
     eq_case: String,
     covers: Vec<Arc<Cover>>,
+    icons: Vec<Arc<AppIcon>>,
     lyrics: Vec<Arc<LyricsResult>>,
 }
 
 impl Demo {
     pub fn new() -> Demo {
-        let covers = SONGS.iter().map(|song| Arc::new(Cover { key: key(song), bytes: cover_png(song.hue) })).collect();
+        let own = std::env::var_os("MUSIC_OVERLAYER_DEMO_COVER").and_then(|path| std::fs::read(path).ok());
+        let cover = |song: &Song| own.clone().unwrap_or_else(|| cover_png(song.hue));
+        let covers = SONGS.iter().map(|song| Arc::new(Cover { key: key(song), bytes: cover(song) })).collect();
         let lyrics = SONGS
             .iter()
             .map(|song| {
@@ -177,7 +264,7 @@ impl Demo {
             .collect();
         Demo {
             state: Mutex::new(State {
-                song: 0,
+                song: usize::from(std::env::var("MUSIC_OVERLAYER_DEMO_SONG").is_ok_and(|v| v == "2")),
                 playing: std::env::var("MUSIC_OVERLAYER_DEMO_PAUSED").is_err(),
                 position_ms: 12_000.0,
                 position_at: Instant::now(),
@@ -185,11 +272,13 @@ impl Demo {
                 repeat: RepeatMode::None,
                 volume: 0.8,
                 beat_since: None,
+                levels: Default::default(),
                 installing: None,
             }),
             started: Instant::now(),
             eq_case: std::env::var("MUSIC_OVERLAYER_DEMO_EQ").unwrap_or_default(),
             covers,
+            icons: APPS.iter().map(|app| Arc::new(app_icon(app.2))).collect(),
             lyrics,
         }
     }
@@ -206,7 +295,14 @@ impl Demo {
             state.position_at = Instant::now();
             track = self::track(&state);
         }
-        MediaSnapshot { track: Some(track), cover: Some(self.covers[state.song].clone()), session_count: 2, seen: seen(), error: None }
+        if std::env::var("MUSIC_OVERLAYER_DEMO_EMPTY").is_ok() {
+            return MediaSnapshot::default();
+        }
+        // One player for each song: picking a player picks its song.
+        let sessions = (0..SONGS.len())
+            .map(|i| SessionChoice { key: i as u64, name: ["Demo Player", "Opera"][i].into(), title: SONGS[i].title.into(), playing: i == state.song && state.playing, shown: i == state.song })
+            .collect();
+        MediaSnapshot { track: Some(track), cover: Some(self.covers[state.song].clone()), session_count: 2, seen: seen(), sessions, error: None }
     }
 
     pub fn send(&self, command: MediaCommand) {
@@ -218,7 +314,7 @@ impl Demo {
                 state.position_at = Instant::now();
                 state.playing = !state.playing;
             }
-            MediaCommand::Next | MediaCommand::CycleSession => {
+            MediaCommand::Next => {
                 state.song = (state.song + 1) % SONGS.len();
                 state.position_ms = 0.0;
                 state.position_at = Instant::now();
@@ -230,6 +326,12 @@ impl Demo {
                 state.position_ms = 0.0;
                 state.position_at = Instant::now();
             }
+            MediaCommand::ShowSession(key) if (key as usize) < SONGS.len() && key as usize != state.song => {
+                state.song = key as usize;
+                state.position_ms = 0.0;
+                state.position_at = Instant::now();
+            }
+            MediaCommand::ListSessions | MediaCommand::ShowSession(_) => {}
             MediaCommand::Shuffle(on) => state.shuffle = on,
             MediaCommand::Repeat(mode) => state.repeat = mode,
             MediaCommand::Seek(ms) => {
@@ -291,6 +393,40 @@ impl Demo {
         if state.beat_since.is_some() {
             state.beat_since = Some(Instant::now());
         }
+    }
+
+    /// A few apps to equalize: the first ones have sound.
+    pub fn apps(&self, eq: &crate::model::EqSettings) -> Arc<Vec<AudioApp>> {
+        let state = self.lock();
+        let apps = APPS.iter().zip(&self.icons).enumerate().map(|(i, (&(id, name, _), icon))| {
+            let sound = i < 4;
+            let (volume, muted) = state.levels.get(id).copied().unwrap_or((0.9 - 0.15 * i as f32, false));
+            let picked = match eq.target {
+                crate::model::EqTarget::Music => i == 0,
+                crate::model::EqTarget::Apps => eq.apps.iter().any(|app| app == id),
+                crate::model::EqTarget::Device => false,
+            };
+            let playing = sound && i != 2 && state.playing;
+            AudioApp {
+                id: id.into(),
+                name: name.into(),
+                playing,
+                sound,
+                volume: sound.then_some(volume),
+                muted,
+                equalized: eq.enabled && picked && playing,
+                icon: Some(icon.clone()),
+            }
+        });
+        Arc::new(apps.collect())
+    }
+
+    pub fn set_app_volume(&self, id: &str, level: f32) {
+        self.lock().levels.entry(id.to_owned()).or_insert((level, false)).0 = level.clamp(0.0, 1.0);
+    }
+
+    pub fn set_app_muted(&self, id: &str, muted: bool) {
+        self.lock().levels.entry(id.to_owned()).or_insert((0.6, muted)).1 = muted;
     }
 
     pub fn volume(&self) -> f32 {

@@ -1,6 +1,7 @@
 //! Drawing helpers: text in the app's styles (with the shadows, fades and scaling CSS gives the
 //! Electron app for free), lucide-style icons and textured rounded rects.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -13,13 +14,51 @@ use eframe::egui::{
 
 use super::fonts::{Weight, font};
 
-/// White at a Tailwind-style opacity (`text-white/55` is `white(0.55)`).
+thread_local! {
+    static INK: Cell<f32> = const { Cell::new(0.0) };
+}
+
+/// On a light surface (1; 0 is a dark one) `white` is a dark ink and `black` is white, so what's
+/// written for dark surfaces can be read there too. Lasts as long as what's returned is kept.
+pub fn ink(dark: f32) -> Ink {
+    Ink(INK.replace(dark))
+}
+
+pub struct Ink(f32);
+
+impl Drop for Ink {
+    fn drop(&mut self) {
+        INK.set(self.0);
+    }
+}
+
+/// White at a Tailwind-style opacity (`text-white/55` is `white(0.55)`), or ink on a light surface.
 pub fn white(alpha: f32) -> Color32 {
-    Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+    let alpha = alpha.clamp(0.0, 1.0);
+    let dark = INK.get();
+    if dark > 0.0 {
+        // Faint text is harder to read in ink than in white: it gets stronger, faint fills don't.
+        let text = ((alpha - 0.15) / 0.2).clamp(0.0, 1.0);
+        let alpha = alpha + 0.6 * alpha * (1.0 - alpha) * text * dark;
+        return with_alpha(Color32::WHITE.lerp_to_gamma(Color32::from_rgb(18, 18, 18), dark), alpha);
+    }
+    Color32::from_white_alpha((alpha * 255.0).round() as u8)
 }
 
 pub fn black(alpha: f32) -> Color32 {
+    let dark = INK.get();
+    if dark > 0.0 {
+        return with_alpha(Color32::BLACK.lerp_to_gamma(Color32::WHITE, dark), alpha);
+    }
     Color32::from_black_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// A light colour for text, darkened on a light surface.
+pub fn readable(color: Color32) -> Color32 {
+    let keep = 1.0 - 0.7 * INK.get();
+    let [r, g, b, a] = color.to_array();
+    let dim = |v: u8| (f32::from(v) * keep).round() as u8;
+    Color32::from_rgba_premultiplied(dim(r), dim(g), dim(b), a)
 }
 
 pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
@@ -216,7 +255,11 @@ fn baked(galley: &Galley, pos: Pos2, offset: Vec2, color: Color32, fx: &Fx<'_>) 
 }
 
 /// A rect filled with a texture (or a colour), rounded, `uv` choosing the part shown.
-pub fn image(painter: &Painter, rect: Rect, radius: impl Into<CornerRadius>, texture: TextureId, uv: Rect, tint: Color32) {
+pub fn image(painter: &Painter, rect: Rect, radius: impl Into<CornerRadius>, texture: TextureId, uv: Rect, mut tint: Color32) {
+    // A picture drawn in `white` keeps its colours on a light surface, where that's an ink.
+    if INK.get() > 0.0 && tint.r() == tint.g() && tint.g() == tint.b() {
+        tint = Color32::from_white_alpha(tint.a());
+    }
     painter.add(RectShape::filled(rect, radius, tint).with_texture(texture, uv));
 }
 
@@ -247,7 +290,11 @@ pub enum Icon {
     Blend,
     ChevronLeft,
     ChevronRight,
-    ArrowLeftRight,
+    ChevronDown,
+    ChevronUp,
+    Check,
+    Maximize,
+    Pencil,
     Shuffle,
     Repeat,
     Repeat1,
@@ -255,8 +302,10 @@ pub enum Icon {
     Volume2,
     VolumeX,
     Plus,
+    Minus,
     RefreshCw,
     RotateCcw,
+    Search,
 }
 
 /// Draws `icon` centred on `center`, `size` points across, with lucide's `strokeWidth`.
@@ -326,11 +375,18 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         }
         Icon::ChevronLeft => polyline(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)]),
         Icon::ChevronRight => polyline(&[(9.0, 18.0), (15.0, 12.0), (9.0, 6.0)]),
-        Icon::ArrowLeftRight => {
-            polyline(&[(8.0, 3.0), (4.0, 7.0), (8.0, 11.0)]);
-            polyline(&[(4.0, 7.0), (20.0, 7.0)]);
-            polyline(&[(16.0, 21.0), (20.0, 17.0), (16.0, 13.0)]);
-            polyline(&[(20.0, 17.0), (4.0, 17.0)]);
+        Icon::ChevronDown => polyline(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
+        Icon::ChevronUp => polyline(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),
+        Icon::Check => polyline(&[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)]),
+        Icon::Pencil => {
+            polyline(&[(17.0, 3.0), (21.0, 7.0), (7.5, 20.5), (2.0, 22.0), (3.5, 16.5), (17.0, 3.0)]);
+            polyline(&[(14.0, 6.0), (18.0, 10.0)]);
+        }
+        Icon::Maximize => {
+            polyline(&[(15.0, 3.0), (21.0, 3.0), (21.0, 9.0)]);
+            polyline(&[(9.0, 21.0), (3.0, 21.0), (3.0, 15.0)]);
+            polyline(&[(21.0, 3.0), (14.0, 10.0)]);
+            polyline(&[(3.0, 21.0), (10.0, 14.0)]);
         }
         Icon::Shuffle => {
             polyline(&[(2.0, 18.0), (3.4, 18.0), (5.2, 17.7), (6.7, 16.3), (12.8, 7.7), (14.2, 6.5), (16.1, 6.0), (22.0, 6.0)]);
@@ -377,11 +433,16 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
             polyline(&[(5.0, 12.0), (19.0, 12.0)]);
             polyline(&[(12.0, 5.0), (12.0, 19.0)]);
         }
+        Icon::Minus => polyline(&[(5.0, 12.0), (19.0, 12.0)]),
         Icon::RefreshCw => {
             polyline(&path(&[&arc(12.0, 12.0, 9.0, 180.0, 315.0), &[(21.0, 8.0)]]));
             polyline(&[(21.0, 3.0), (21.0, 8.0), (16.0, 8.0)]);
             polyline(&path(&[&arc(12.0, 12.0, 9.0, 0.0, 135.0), &[(3.0, 16.0)]]));
             polyline(&[(8.0, 16.0), (3.0, 16.0), (3.0, 21.0)]);
+        }
+        Icon::Search => {
+            painter.circle_stroke(at(11.0, 11.0), 8.0 * k, stroke);
+            polyline(&[(21.0, 21.0), (16.7, 16.7)]);
         }
         Icon::RotateCcw => {
             polyline(&path(&[&arc(12.0, 12.0, 9.0, 180.0, -135.0), &[(3.0, 8.0)]]));

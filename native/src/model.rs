@@ -65,8 +65,22 @@ pub struct MediaSnapshot {
     pub session_count: usize,
     /// Every app that had a session since the overlay started, also those it doesn't show.
     pub seen: Vec<Player>,
+    /// The players with a session, as last asked for (`MediaCommand::ListSessions`).
+    pub sessions: Vec<SessionChoice>,
     /// A problem reading Windows media, for the UI to show.
     pub error: Option<String>,
+}
+
+/// A player with a session, to pick the one the card shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionChoice {
+    pub key: u64,
+    pub name: String,
+    /// What it plays.
+    pub title: String,
+    pub playing: bool,
+    /// The one on the card.
+    pub shown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,8 +169,10 @@ pub enum MediaCommand {
     Previous,
     /// Jump to this position (ms).
     Seek(f64),
-    /// Show the next player (when several have a session).
-    CycleSession,
+    /// Fill `MediaSnapshot::sessions` (it isn't kept up to date: reading every player costs).
+    ListSessions,
+    /// Show this one of them.
+    ShowSession(u64),
     Shuffle(bool),
     Repeat(RepeatMode),
 }
@@ -244,6 +260,150 @@ impl LyricsSize {
     }
 }
 
+/// How the other visualizer looks (`Settings::new_visualizer`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisualizerStyle {
+    #[default]
+    Radial,
+    Bars,
+    Grid,
+    Line,
+    Dots,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [VisualizerStyle; 5] = [Self::Radial, Self::Bars, Self::Grid, Self::Line, Self::Dots];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Radial => "Radial",
+            Self::Bars => "Bars",
+            Self::Grid => "Grid",
+            Self::Line => "Line",
+            Self::Dots => "Dots",
+        }
+    }
+    /// The style `by` places further on; after the last one comes the first.
+    pub fn next(self, by: i32) -> VisualizerStyle {
+        let at = Self::ALL.iter().position(|&style| style == self).unwrap_or(0) as i32;
+        Self::ALL[(at + by).rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+}
+
+/// What the overlay folds into while it isn't used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Folded {
+    #[default]
+    Pill,
+    /// Only a small logo, which opens the card when it's clicked.
+    Logo,
+}
+
+/// Steps through a list of choices, shown as chips or behind arrows.
+macro_rules! choices {
+    ($(#[$meta:meta])* $name:ident { $first:ident => $first_label:literal $(, $variant:ident => $label:literal)* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum $name {
+            #[default]
+            $first,
+            $($variant,)*
+        }
+
+        impl $name {
+            pub const ALL: &[$name] = &[$name::$first $(, $name::$variant)*];
+            pub fn label(self) -> &'static str {
+                match self {
+                    $name::$first => $first_label,
+                    $($name::$variant => $label,)*
+                }
+            }
+            /// The choice `by` places further on; after the last one comes the first. Not every list
+            /// is stepped through.
+            #[allow(dead_code)]
+            pub fn next(self, by: i32) -> $name {
+                let at = Self::ALL.iter().position(|&choice| choice == self).unwrap_or(0) as i32;
+                Self::ALL[(at + by).rem_euclid(Self::ALL.len() as i32) as usize]
+            }
+        }
+    };
+}
+
+choices! {
+    /// The logo the overlay folds into (`ui/logo.rs` draws them). Own: the user's own picture
+    /// (`Settings::logo_picture`).
+    LogoStyle {
+        Cover => "Album cover",
+        Emblem => "Emblem",
+        Own => "Own picture",
+    }
+}
+
+impl LogoStyle {
+    /// A picture that moves on the beats as `LogoMotion` says (the cover turns instead).
+    pub fn moves_on_beats(self) -> bool {
+        matches!(self, LogoStyle::Emblem | LogoStyle::Own)
+    }
+}
+
+choices! {
+    /// How the user's own picture moves while the music plays.
+    LogoMotion {
+        Bounce => "Bounce",
+        Float => "Float",
+        Dance => "Dance",
+        Spin => "Spin",
+        Still => "Still",
+    }
+}
+
+choices! {
+    LogoFinish { Solid => "Solid", Glass => "Glass", Neon => "Neon", Outline => "Outline" }
+}
+
+choices! {
+    LogoColor { Own => "Its own", Album => "Album", White => "White", Black => "Black" }
+}
+
+choices! {
+    /// How the pill and the card are drawn (`ui/skin.rs`).
+    Skin {
+        Classic => "Classic",
+        Glass => "Glass",
+        Neon => "Neon",
+        Midnight => "Midnight",
+    }
+}
+
+/// An app on this PC that can be equalized.
+#[derive(Clone, Debug)]
+pub struct AudioApp {
+    /// Its process, lower case with ".exe" ("opera.exe"): what `EqSettings::apps` holds.
+    pub id: String,
+    /// "Opera".
+    pub name: String,
+    /// Playing sound right now.
+    pub playing: bool,
+    /// It has a place in Windows' volume mixer. Other open apps can be picked too: they're
+    /// equalized once they make a sound.
+    pub sound: bool,
+    /// Its level in the mixer, 0..=1, as the user set it. None without `sound`.
+    pub volume: Option<f32>,
+    pub muted: bool,
+    /// Being equalized right now.
+    pub equalized: bool,
+    pub icon: Option<Arc<AppIcon>>,
+}
+
+/// A square icon, straight (not premultiplied) RGBA. The same app keeps the same Arc.
+#[derive(Debug)]
+pub struct AppIcon {
+    pub size: usize,
+    pub rgba: Vec<u8>,
+}
+
 /// Saved between runs (%APPDATA%\Music Overlayer Native\settings.json).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -258,14 +418,38 @@ pub struct Settings {
     /// Where the overlay window's top-left is on screen (physical pixels); None: top right.
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
-    /// The moving bars on the pill and the cover.
+    /// The moving bars on the pill and over the artwork.
     pub visualizer: bool,
-    /// The overlay glows and bounces a little on the music's beats.
+    /// The other visualizer, in five styles, instead of the bars. Not in the menu: only switched
+    /// on in the settings file, and then its style can be picked in the menu.
+    pub new_visualizer: bool,
+    pub visualizer_style: VisualizerStyle,
+    /// The whole overlay grows a little on the music's beats.
     pub beat_reaction: bool,
     /// A link or path to the picture behind the pill and the card; empty: the blurred artwork.
     pub background: String,
     /// How much that picture is darkened, 0..=0.9.
     pub background_dim: f32,
+    /// How blurred it is (points), how strong its colours are (1: as they are) and how close it is.
+    pub background_blur: f32,
+    pub background_color: f32,
+    pub background_zoom: f32,
+    /// The overlay's own colours come from that picture instead of the artwork.
+    pub background_tints: bool,
+    /// A light follows the mouse around the overlay's edge.
+    pub spotlight: bool,
+    pub folded: Folded,
+    pub logo: LogoStyle,
+    pub logo_finish: LogoFinish,
+    pub logo_color: LogoColor,
+    /// How big the logo is, 0.6..=2 (1: 64 points across).
+    pub logo_size: f32,
+    /// A link or path to the picture for `LogoStyle::Own`.
+    pub logo_picture: String,
+    pub logo_motion: LogoMotion,
+    pub skin: Skin,
+    /// How big the open card is, 0.75..=1.5.
+    pub card_zoom: f32,
     pub eq: EqSettings,
     pub players: PlayerFilter,
     /// The overlay's boost per app id ("Spotify.exe"), 1..=2 (2 is 200%). Missing: 1.
@@ -275,8 +459,34 @@ pub struct Settings {
     pub whispering: HashMap<String, f32>,
     /// Players the overlay sent to VB-CABLE and hasn't sent back yet (same reason).
     pub routed_apps: Vec<String>,
+    /// Each app's mixer level and mute before the overlay first changed them: given back when it
+    /// closes, so the app isn't left quiet without it.
+    pub levels_before: HashMap<String, (f32, bool)>,
+    /// The level and mute picked in the overlay for each app: set again when it opens.
+    pub levels_chosen: HashMap<String, (Option<f32>, Option<bool>)>,
     /// When VB-CABLE's setup was run (Unix ms): until Windows restarts it may not show up.
     pub cable_installed_at: Option<u64>,
+    /// A soft click on buttons, and a ding when a new version is out.
+    pub sounds: bool,
+    /// The newest version the ding was played for: once for each.
+    pub announced_version: String,
+}
+
+impl Settings {
+    pub fn pick_visualizer(&mut self, style: VisualizerStyle) {
+        self.visualizer_style = style;
+        // Picking one is asking to see it.
+        self.visualizer = true;
+    }
+
+    /// The overlay's boost for this player, 1..=2. None is kept for 1.
+    pub fn set_boost(&mut self, app: &str, boost: f32) {
+        if boost > 1.0 {
+            self.boosts.insert(app.to_owned(), boost);
+        } else {
+            self.boosts.remove(app);
+        }
+    }
 }
 
 impl Default for Settings {
@@ -290,26 +500,48 @@ impl Default for Settings {
             window_x: None,
             window_y: None,
             visualizer: true,
+            new_visualizer: false,
+            visualizer_style: VisualizerStyle::Radial,
             beat_reaction: true,
             background: String::new(),
             background_dim: 0.4,
+            background_blur: 0.0,
+            background_color: 1.0,
+            background_zoom: 1.0,
+            background_tints: true,
+            spotlight: true,
+            folded: Folded::Pill,
+            logo: LogoStyle::Cover,
+            logo_finish: LogoFinish::Solid,
+            logo_color: LogoColor::Own,
+            logo_size: 1.0,
+            logo_picture: String::new(),
+            logo_motion: LogoMotion::Bounce,
+            skin: Skin::Classic,
+            card_zoom: 1.0,
             eq: EqSettings::default(),
             players: PlayerFilter::default(),
             boosts: HashMap::new(),
             whispering: HashMap::new(),
             routed_apps: Vec::new(),
+            levels_before: HashMap::new(),
+            levels_chosen: HashMap::new(),
             cable_installed_at: None,
+            sounds: true,
+            announced_version: String::new(),
         }
     }
 }
 
 /// What the equalizer changes. Music: only the player the overlay shows (its sound goes through
-/// VB-CABLE and the overlay equalizes it). Device: everything on the output device, through
+/// VB-CABLE and the overlay equalizes it). Apps: the ones in `EqSettings::apps`, the same way,
+/// whether or not the overlay shows them. Device: everything on the output device, through
 /// Equalizer APO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EqTarget {
     Music,
+    Apps,
     Device,
 }
 
@@ -325,6 +557,8 @@ pub struct EqUserPreset {
 pub struct EqSettings {
     pub enabled: bool,
     pub target: EqTarget,
+    /// The apps picked (`AudioApp::id`), for `EqTarget::Apps`.
+    pub apps: Vec<String>,
     /// One gain (dB) per band in eq::BANDS.
     pub gains: [f32; 10],
     /// Manual preamp (dB). Automatic headroom is added on top so boosts never clip.
@@ -336,7 +570,7 @@ pub struct EqSettings {
 
 impl Default for EqSettings {
     fn default() -> Self {
-        Self { enabled: true, target: EqTarget::Music, gains: [0.0; 10], preamp: 0.0, preset_id: "flat".into(), user_presets: Vec::new() }
+        Self { enabled: true, target: EqTarget::Music, apps: Vec::new(), gains: [0.0; 10], preamp: 0.0, preset_id: "flat".into(), user_presets: Vec::new() }
     }
 }
 
@@ -383,7 +617,7 @@ pub struct MusicEqStatus {
     pub installing: bool,
     /// VB-CABLE was installed but doesn't show up yet: Windows must restart.
     pub restart_pending: bool,
-    /// The player being equalized right now (its name).
+    /// What's being equalized right now: the player's name, or "Opera and Discord".
     pub active: Option<String>,
     /// Volume can go above 100%.
     pub boost_available: bool,

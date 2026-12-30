@@ -101,6 +101,22 @@ fn cut_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// Most apps equalized at once.
+pub const APPS_MAX: usize = 16;
+
+/// Lower case, each once, nothing empty.
+fn tidy_apps(apps: Vec<String>) -> Vec<String> {
+    let mut tidy: Vec<String> = Vec::new();
+    for app in apps {
+        let app = app.trim().to_lowercase();
+        if !app.is_empty() && app.len() < 300 && !tidy.contains(&app) {
+            tidy.push(app);
+        }
+    }
+    tidy.truncate(APPS_MAX);
+    tidy
+}
+
 /// Puts anything read from disk back in range.
 pub fn sanitize(eq: EqSettings) -> EqSettings {
     let user_presets = eq
@@ -116,6 +132,7 @@ pub fn sanitize(eq: EqSettings) -> EqSettings {
     EqSettings {
         enabled: eq.enabled,
         target: eq.target,
+        apps: tidy_apps(eq.apps),
         gains: sanitize_gains(&eq.gains),
         preamp: round_half(clamp(finite(eq.preamp, 0.0), PREAMP_MIN_DB, PREAMP_MAX_DB)),
         preset_id: cut_chars(&eq.preset_id, ID_MAX),
@@ -299,6 +316,12 @@ pub fn monotone_slopes(ys: &[f32], gap: f32) -> Vec<f32> {
     slopes
 }
 
+/// How much louder these gains make the bass against the rest of the sound (1: not at all).
+pub fn bass_lift(gains: &[f32; 10]) -> f32 {
+    let mean = |gains: &[f32]| gains.iter().sum::<f32>() / gains.len() as f32;
+    10f32.powf((mean(&gains[..3]) - mean(&gains[3..8])) / 20.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +400,7 @@ Filter 10: ON PK Fc 16000 Hz Gain 4.5 dB Q 1.41\r\n";
         let raw = EqSettings {
             enabled: false,
             target: EqTarget::Device,
+            apps: vec!["Opera.exe".into(), " opera.exe".into(), String::new()],
             gains: [13.0, -20.0, f32::NAN, 1.24, 1.25, -1.25, 0.74, f32::INFINITY, 2.0, -0.2],
             preamp: 9.0,
             preset_id: "x".repeat(50),
@@ -393,6 +417,7 @@ Filter 10: ON PK Fc 16000 Hz Gain 4.5 dB Q 1.41\r\n";
         assert_eq!(eq.user_presets[0].gains, [12.0; 10]);
         assert!(!eq.enabled);
         assert_eq!(eq.target, EqTarget::Device);
+        assert_eq!(eq.apps, ["opera.exe"]);
         assert_eq!(sanitize(EqSettings { preamp: -13.0, ..EqSettings::default() }).preamp, -12.0);
     }
 
